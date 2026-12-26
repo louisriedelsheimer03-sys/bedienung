@@ -61,7 +61,7 @@ h2 { font-size: 15px; font-weight: 600; color: var(--gelb); margin: 20px 0 8px; 
 #app { max-width: 620px; margin: 0 auto; min-height: 100dvh; display: flex; flex-direction: column; }
 main { flex: 1; padding: 12px 12px 20px; }
 .kopf {
-  position: sticky; top: 0; z-index: 2;
+  position: sticky; top: var(--netz, 0px); z-index: 2;
   background: var(--blau);
   padding: calc(8px + env(safe-area-inset-top)) 12px 18px;
 }
@@ -208,3 +208,28 @@ button.wahl .rechtsb { margin-left: auto; text-align: right; }
 .balken { display: block; height: 10px; border-radius: 5px; background: var(--rand); margin: 5px 0 2px; }
 .balken.erster { background: var(--gelb); }
 .qr svg { display: block; width: min(100%, 340px); margin: 12px auto; border-radius: 12px; }
+
+/* Verbindung */
+#netz { position: sticky; top: 0; z-index: 4; background: var(--gelb); color: #16203a; font-size: 15px; font-weight: 600; text-align: center; padding: calc(6px + env(safe-area-inset-top)) 12px 6px; }
+#netz[hidden] { display: none; }
+.code { font-size: 26px; font-weight: 700; letter-spacing: 1px; text-align: center; margin-bottom: 8px; }
+
+/* Reihen */
+.reihe { margin-bottom: 12px; }
+.reihenkopf { width: 100%; display: flex; justify-content: space-between; align-items: center; background: transparent; padding: 0 4px; }
+.reihenkopf .zahl { color: var(--leise); }
+.tischreihe { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+.tischreihe button { min-height: 54px; padding: 2px; background: var(--flaeche); border: 2px solid transparent; display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.15; color: var(--leise); }
+.tischreihe b { font-size: 19px; }
+.tischreihe .zahl { font-size: 14px; }
+.tischreihe .belegt { background: var(--flaeche2); color: var(--text); }
+.tischreihe .neu { border-color: var(--gelb); }
+.tischnr { min-width: 34px; font-size: 22px; }
+.wahl .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.wahl.andere { margin-bottom: 10px; border-color: var(--rand); font-size: 16px; }
+.art { font-size: 14px; font-weight: 700; color: var(--gelb); }
+.art.bestellt { color: var(--gruen); }
+.wer { font-size: 14px; color: var(--leise); white-space: nowrap; }
+.wer::before { content: "· "; }
+.tischkopf { display: flex; align-items: center; justify-content: space-between; margin: 16px 0 8px; }
+.tischkopf h2 { margin: 0; font-size: 18px; }

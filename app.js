@@ -18,42 +18,278 @@ const REIHENFOLGE = [...ARTIKEL.keys()];
 const rang = id => { const i = REIHENFOLGE.indexOf(id); return i < 0 ? 999 : i; };
 const sorten = pid => [...ARTIKEL.values()].filter(a => a.produkt === pid);
 const ANZAHL_TISCHE = REIHEN.reduce((a, b) => a + b, 0);
+// Reihen: Nummer -> Tische von vorne nach hinten
+const REIHE = []; { let t = 1; for (const n of REIHEN) { REIHE.push(Array.from({ length: n }, () => t++)); } }
+const reiheVon = t => REIHE.findIndex(r => r.includes(Number(t))) + 1;
 
-/* ---------- Speicher ---------- */
+/* ---------- Speicher ----------
+   Jedes einzelne Stück ist ein eigener Eintrag, so können zwei Bedienungen gleichzeitig am selben Tisch arbeiten.
+   S.basis: letzter bekannter gemeinsamer Stand
+     t/<Tag>/p/<id>  offenes Stück {t Tisch, a Artikel, n Name, p Preis, no Notiz, al Allergie, g Handy, v Bedienung, ab bestellt}
+     t/<Tag>/z/<id>  Zahlung {g, v, zeit, summe, posten: [Stücke]}
+     t/<Tag>/aus/<Artikel>  ausverkauft
+     s/<Tag>/<Handy>  Verkaufszahlen einer Bedienung {name, umsatz, stand, mengen}
+   S.warte: eigene Änderungen, die noch nicht beim Server angekommen sind
+   D: das, was die App anzeigt (basis mit warte obendrauf) */
 const SCHLUESSEL = 'kbv-bedienung-v1';
-const zufall = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), b => (b % 36).toString(36)).join('');
-// geraet: zufällige Kennung dieses Handys, fremd: Abende der anderen Bedienungen für die Übersicht
-const leer = () => ({ nr: 1, name: '', geraet: zufall(), abend: null, tische: {}, zahlungen: [], aus: {}, archiv: [], fremd: {} });
+const zufall = (n = 8) => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => (b % 36).toString(36)).join('');
+const leer = () => ({ v: 2, nr: 1, name: '', geraet: zufall(), abend: null, team: '', basis: {}, warte: [], archiv: [], trink: {}, ansicht: 'reihen' });
+const kopie = x => JSON.parse(JSON.stringify(x));
 
 function laden() {
   let roh = null;
   try {
     roh = localStorage.getItem(SCHLUESSEL);
-    return roh ? Object.assign(leer(), JSON.parse(roh)) : leer();
+    if (!roh) return leer();
+    const s = JSON.parse(roh);
+    return s.v === 2 ? Object.assign(leer(), s) : umziehen(s);
   } catch (e) {
     // Beschädigte Daten nicht wegwerfen, sondern zur Seite legen
     try { if (roh) localStorage.setItem(SCHLUESSEL + '-defekt', roh); } catch (_) {}
     return leer();
   }
 }
-let S = laden();
 let speicherFehler = false;
-
 function speichern() {
-  S.stand = Date.now(); // auch nach Storno ist der letzte Stand der gültige
   try { localStorage.setItem(SCHLUESSEL, JSON.stringify(S)); speicherFehler = false; }
   catch (e) { speicherFehler = true; }
 }
+
+// Wert an einem Pfad wie "t/2026-12-26/p/abc" lesen und setzen, null löscht
+const teile = pfad => pfad.split('/').filter(Boolean);
+const hole = (o, pfad) => teile(pfad).reduce((x, k) => (x == null ? undefined : x[k]), o);
+function setze(o, pfad, wert) {
+  const k = teile(pfad), ende = k.pop();
+  const weg = [];
+  for (const s of k) {
+    if (o[s] == null || typeof o[s] !== 'object') { if (wert == null) return; o[s] = {}; }
+    weg.push([o, s]); o = o[s];
+  }
+  if (wert == null) {
+    delete o[ende];
+    for (const [v, s] of weg.reverse()) if (!Object.keys(v[s]).length) delete v[s]; else break;
+  } else o[ende] = kopie(wert);
+}
+
+// Nach Mitternacht zählt noch zum Abend davor
+const tagAus = ms => { const d = new Date(ms - 6 * 3600e3); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+let idNr = 0;
+const neueId = () => Date.now().toString(36) + (idNr = (idNr + 1) % 1296).toString(36).padStart(2, '0') + zufall(3);
+
+// Daten der ersten Fassung (24. und 25.12.2026) übernehmen
+function umziehen(alt) {
+  const s = Object.assign(leer(), { name: alt.name || '', geraet: alt.geraet || zufall() });
+  const zahlung = (z, name) => {
+    const id = neueId();
+    if (z.trinkgeld) s.trink[id] = z.trinkgeld;
+    return [id, { g: s.geraet, v: name || 'Bedienung', zeit: z.zeit, summe: z.summe,
+      posten: z.posten.flatMap(p => Array.from({ length: p.menge }, () => stueckAus({ t: z.tisch, a: p.artikel, n: p.name, p: p.preis, no: p.notiz, al: p.allergie, ab: true, g: s.geraet, v: name })).map(u => ({ id: neueId(), ...u }))) }];
+  };
+  const proTag = {};
+  for (const a of alt.archiv || []) {
+    const tag = tagAus(a.start), e = proTag[tag] || (proTag[tag] = { tag, name: a.name || s.name, zahlungen: {} });
+    for (const z of a.zahlungen) { const [id, x] = zahlung(z, e.name); e.zahlungen[id] = x; }
+  }
+  if (alt.abend) {
+    const tag = tagAus(alt.abend.start);
+    s.abend = { start: alt.abend.start, tag };
+    const da = proTag[tag]; delete proTag[tag];
+    for (const [id, x] of [...Object.entries(da ? da.zahlungen : {}), ...(alt.zahlungen || []).map(z => zahlung(z, s.name))]) setze(s.basis, `t/${tag}/z/${id}`, x);
+    for (const [t, liste] of Object.entries(alt.tische || {})) for (const z of liste) for (let i = 0; i < z.menge; i++) {
+      setze(s.basis, `t/${tag}/p/${neueId()}`, stueckAus({ t: Number(t), a: z.artikel, n: z.name, p: z.preis, no: z.notiz, al: z.allergie, ab: z.abgegeben, g: s.geraet, v: s.name }));
+    }
+    for (const a of Object.keys(alt.aus || {})) setze(s.basis, `t/${tag}/aus/${a}`, true);
+    const eigen = Object.values(hole(s.basis, `t/${tag}/z`) || {});
+    if (eigen.length) setze(s.basis, `s/${tag}/${s.geraet}`, zahlenAus(eigen, s.name));
+  }
+  s.archiv = Object.values(proTag);
+  for (const a of s.archiv) setze(s.basis, `s/${a.tag}/${s.geraet}`, zahlenAus(Object.values(a.zahlungen), a.name));
+  for (const f of Object.values(alt.fremd || {})) setze(s.basis, `s/${tagAus(f.start)}/${f.geraet}`, { name: f.name, umsatz: f.umsatz, stand: f.stand, mengen: f.mengen });
+  return s;
+}
+// Leere Felder weglassen, das spart Datenverkehr
+function stueckAus({ t, a, n, p, no, al, ab, g, v }) {
+  const u = { t, a, n, p, g, v: v || 'Bedienung' };
+  if (no) u.no = no;
+  if (al) u.al = true;
+  if (ab) u.ab = true;
+  return u;
+}
+function zahlenAus(zahlungen, name) {
+  const mengen = {};
+  let umsatz = 0;
+  for (const z of zahlungen) { umsatz += z.summe; for (const u of Object.values(z.posten || {})) mengen[u.a] = (mengen[u.a] || 0) + 1; }
+  return { name, umsatz, stand: Date.now(), mengen };
+}
+
+let S = laden();
 speichern(); // damit die Kennung gleich beim ersten Öffnen feststeht
 
+let D = {}, O = [];   // O: alle offenen Stücke des Abends
+const abendDaten = () => (S.abend && hole(D, 't/' + S.abend.tag)) || {};
+const zahlungen = () => Object.entries(abendDaten().z || {}).map(([id, z]) => ({ id, ...z, posten: Object.values(z.posten || {}) })).sort((a, b) => a.zeit - b.zeit);
+const eigeneZahlungen = () => zahlungen().filter(z => z.g === S.geraet);
+const ausverkauft = a => !!(abendDaten().aus || {})[a];
+function neuBerechnen() {
+  D = kopie(S.basis);
+  for (const w of S.warte) for (const [k, v] of Object.entries(w.patch)) setze(D, k, v);
+  // Was schon bezahlt ist, ist nie mehr offen, auch wenn ein anderes Handy es verspätet nochmal schickt
+  const bezahlt = new Set(zahlungen().flatMap(z => z.posten.map(u => u.id)));
+  O = Object.entries(abendDaten().p || {}).filter(([id, u]) => u && u.a && u.t && !bezahlt.has(id))
+    .map(([id, u]) => ({ id, ...u })).sort((a, b) => (a.id < b.id ? -1 : 1));
+}
+
 let vorher = null;
-function aendern(fn, meldung) {
-  const alt = JSON.stringify(S);
-  fn();
-  speichern();
-  vorher = meldung ? alt : null;
+// patch: { Pfad: neuer Wert oder null }. Alles in einem patch gilt zusammen oder gar nicht.
+function aendern(patch, meldung) {
+  if (!Object.keys(patch).length) return;
+  const zurueck = Object.fromEntries(Object.keys(patch).map(k => [k, kopie(hole(D, k) ?? null)]));
+  anwenden(patch);
+  vorher = meldung ? zurueck : null;
   zeichnen();
   if (meldung) toast(meldung); else toastWeg();
+}
+function anwenden(patch) {
+  if (S.team && SERVER) S.warte.push({ nr: S.nr++, patch: kopie(patch) });
+  else for (const [k, v] of Object.entries(patch)) setze(S.basis, k, v);
+  neuBerechnen(); speichern(); senden();
+}
+const pf = rest => `t/${S.abend.tag}/${rest}`;
+// Nach jeder Zahlung die eigenen Verkaufszahlen für die Übersicht mitschreiben
+function mitZahlen(patch) {
+  const alle = kopie(abendDaten().z || {});
+  for (const [k, v] of Object.entries(patch)) if (k.startsWith(pf('z/'))) { const id = teile(k).pop(); if (v) alle[id] = v; else delete alle[id]; }
+  const eigen = Object.values(alle).filter(z => z.g === S.geraet);
+  return { ...patch, [`s/${S.abend.tag}/${S.geraet}`]: eigen.length ? zahlenAus(eigen, S.name) : null };
+}
+
+/* ---------- Gemeinsamer Stand über das Internet ----------
+   Änderungen gehen der Reihe nach zum Server, der schickt sie sofort an alle anderen Handys.
+   Ohne Netz läuft alles weiter und wird nachgeschickt. */
+const wurzel = () => `${SERVER}/abende/${S.team}`;
+let sendet = false, sendePause = 0, sendeUhr = 0, codeFalsch = false;
+async function senden() {
+  clearTimeout(sendeUhr);
+  if (sendet || !S.team || !SERVER || !S.warte.length) return;
+  sendet = true;
+  const w = S.warte[0];
+  const abbruch = new AbortController(), uhr = setTimeout(() => abbruch.abort(), 10000);
+  let ok = false;
+  try {
+    const r = await fetch(`${wurzel()}.json?print=silent`, { method: 'PATCH', body: JSON.stringify(w.patch), signal: abbruch.signal });
+    ok = r.ok;
+    if (r.ok) codeFalsch = false; else if (r.status === 401 || r.status === 403) codeFalsch = true;
+  } catch (_) {}
+  clearTimeout(uhr);
+  sendet = false;
+  if (ok) {
+    sendePause = 0;
+    if (S.warte[0] && S.warte[0].nr === w.nr) {
+      S.warte.shift();
+      for (const [k, v] of Object.entries(w.patch)) setze(S.basis, k, v);
+      speichern();
+    }
+    if (S.warte.length) senden(); else netzZeigen();
+  } else {
+    sendePause = Math.min(sendePause ? sendePause * 2 : 1000, 15000);
+    sendeUhr = setTimeout(senden, sendePause);
+    netzZeigen();
+  }
+}
+
+let stroeme = [], verbundenMit = '', letztesZeichen = 0, neuUhr = 0;
+const wasHoeren = () => (S.team && SERVER ? ['s', ...(S.abend ? ['t/' + S.abend.tag] : [])] : []);
+const verbunden = () => stroeme.length > 0 && stroeme.every(s => s.da);
+function verbinden(neu = false) {
+  const ziel = S.team + '|' + wasHoeren().join('|');
+  if (!neu && ziel === verbundenMit) return;
+  verbundenMit = ziel;
+  clearTimeout(neuUhr);
+  stroeme.forEach(s => s.es.close());
+  letztesZeichen = Date.now();
+  stroeme = wasHoeren().map(pfad => {
+    const s = { es: new EventSource(`${wurzel()}/${pfad}.json`), da: false };
+    const lebt = () => { letztesZeichen = Date.now(); };
+    const neues = art => ev => {
+      lebt();
+      const { path, data } = JSON.parse(ev.data);
+      if (art === 'put') setze(S.basis, pfad + path, data);
+      else for (const [k, v] of Object.entries(data || {})) setze(S.basis, `${pfad}/${path}/${k}`, v);
+      if (!s.da) { s.da = true; codeFalsch = false; if (S.warte.length) { sendePause = 0; senden(); } netzZeigen(); }
+      vonAussen();
+    };
+    s.es.addEventListener('put', neues('put'));
+    s.es.addEventListener('patch', neues('patch'));
+    s.es.addEventListener('keep-alive', lebt);
+    const aus = () => {
+      s.da = false; netzZeigen();
+      if (s.es.readyState === 2) { clearTimeout(neuUhr); neuUhr = setTimeout(() => { codePruefen(S.team).then(e => { codeFalsch = e === 'falsch'; netzZeigen(); }); verbinden(true); }, 5000); }
+    };
+    s.es.addEventListener('cancel', aus);
+    s.es.onerror = aus;
+    return s;
+  });
+  netzZeigen();
+}
+// Der Server meldet sich alle 30 Sekunden. Bleibt er still, ist die Verbindung tot (z. B. nach Handysperre).
+function lebtNoch() { if (stroeme.length && document.visibilityState === 'visible' && Date.now() - letztesZeichen > 45000) verbinden(true); }
+setInterval(lebtNoch, 10000);
+window.addEventListener('online', () => { sendePause = 0; senden(); if (!verbunden()) verbinden(true); });
+window.addEventListener('offline', () => { stroeme.forEach(s => { s.da = false; }); netzZeigen(); });
+
+async function codePruefen(code) {
+  try {
+    const r = await fetch(`${SERVER}/abende/${code}/s.json?shallow=true`, { signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined });
+    return r.ok ? 'gut' : r.status === 401 || r.status === 403 ? 'falsch' : 'netz';
+  } catch (_) { return 'netz'; }
+}
+const codeAus = text => { const m = /team\/([A-Za-z0-9]{12})(?![A-Za-z0-9])/.exec(text), c = (m ? m[1] : text.replace(/[^A-Za-z0-9]/g, '')).toUpperCase(); return c.length === 12 ? c : null; };
+const codeSchoen = c => c.match(/.{4}/g).join(' ');
+const teamLink = () => location.href.split(/[?#]/)[0] + '#team/' + S.team;
+// Was bisher nur auf diesem Handy war, kommt mit in den gemeinsamen Stand
+function teamSetzen(code) {
+  const mit = {};
+  for (const [tag, d] of Object.entries(S.basis.t || {})) for (const [art, e] of Object.entries(d)) for (const [id, x] of Object.entries(e)) mit[`t/${tag}/${art}/${id}`] = x;
+  for (const [tag, e] of Object.entries(S.basis.s || {})) for (const [g, x] of Object.entries(e)) mit[`s/${tag}/${g}`] = x;
+  S.team = code; codeFalsch = false;
+  if (Object.keys(mit).length) S.warte.push({ nr: S.nr++, patch: mit });
+  neuBerechnen(); speichern(); verbinden(); senden();
+}
+async function teamBeitreten(text, danach) {
+  const code = codeAus(text);
+  if (!code) return 'Der Team-Code hat 12 Zeichen.';
+  if (code !== S.team) {
+    if (await codePruefen(code) === 'falsch') return 'Dieser Team-Code stimmt nicht.';
+    teamSetzen(code);
+  }
+  danach();
+  return '';
+}
+
+// Neues von den anderen: kurz sammeln und nie mitten in einem Fingertipp neu zeichnen, sonst geht der Tipp verloren
+let druck = false, aussenUhr = 0;
+function vonAussen() {
+  if (aussenUhr) return;
+  const los = () => {
+    if (druck) { aussenUhr = setTimeout(los, 60); return; }
+    aussenUhr = 0;
+    neuBerechnen(); speichern(); zeichnen(); if (dlg.open && dlgLebt) neuZeichnen();
+  };
+  aussenUhr = setTimeout(los, 80);
+}
+let druckUhr = 0;
+document.addEventListener('pointerdown', () => { druck = true; clearTimeout(druckUhr); druckUhr = setTimeout(() => { druck = false; }, 1500); }, true);
+for (const e of ['pointerup', 'pointercancel']) document.addEventListener(e, () => { clearTimeout(druckUhr); druckUhr = setTimeout(() => { druck = false; }, 40); }, true);
+
+let netzUhr = 0;
+function netzZeigen() {
+  const e = $('#netz'), zeig = text => { clearTimeout(netzUhr); netzUhr = 0; e.textContent = text; e.hidden = !text; document.documentElement.style.setProperty('--netz', e.offsetHeight + 'px'); };
+  if (!S.team || !SERVER) return zeig('');
+  if (codeFalsch) return zeig('Der Team-Code stimmt nicht mehr. Unter „Mein Abend“ neu eingeben.');
+  const weg = () => !verbunden() || sendePause > 0;
+  if (!weg()) return zeig('');
+  // Kurze Aussetzer nicht melden. Läuft die Uhr schon, nicht neu stellen, sonst käme der Hinweis nie.
+  if (!netzUhr && e.hidden) netzUhr = setTimeout(() => zeig(weg() ? 'Kein Netz. Einfach weiterschreiben, die anderen sehen es, sobald wieder Internet da ist.' : ''), 3000);
 }
 
 /* ---------- Helfer ---------- */
@@ -67,49 +303,44 @@ function cent(text) {
 }
 const datum = ms => new Date(ms).toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit', year: 'numeric' });
 const uhr = ms => new Date(ms).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
-const summe = zeilen => zeilen.reduce((s, z) => s + z.preis * z.menge, 0);
-const stueck = zeilen => zeilen.reduce((s, z) => s + z.menge, 0);
-const zeilen = t => S.tische[t] || [];
-const offeneTische = () => Object.keys(S.tische).filter(t => S.tische[t].length).map(Number).sort((a, b) => a - b);
+const summe = stuecke => stuecke.reduce((s, u) => s + u.p, 0);
+const vonTisch = t => O.filter(u => u.t === t);
+const tischeAus = stuecke => [...new Set(stuecke.map(u => u.t))].sort((a, b) => a - b);
+const meins = u => u.g === S.geraet;
+const tischText = t => 'Tisch ' + t.join(', ');
 
-function platz(t) {
-  let bis = 0;
-  for (let r = 0; r < REIHEN.length; r++) {
-    bis += REIHEN[r];
-    if (t <= bis) return `Reihe ${r + 1}, Platz ${(t - 1) * PLAETZE_PRO_TISCH + 1} bis ${t * PLAETZE_PRO_TISCH}`;
+function platz(t) { return `Reihe ${reiheVon(t)}, Platz ${(t - 1) * PLAETZE_PRO_TISCH + 1} bis ${t * PLAETZE_PRO_TISCH}`; }
+
+// Gleiche Stücke zu einer Zeile zusammenfassen
+function gruppen(stuecke, felder = ['t', 'a', 'n', 'p', 'no', 'al', 'ab', 'g']) {
+  const m = new Map();
+  for (const u of stuecke) {
+    const key = felder.map(f => u[f] ?? '').join('|');
+    const g = m.get(key) || { ...u, key, ids: [], menge: 0, tische: new Set() };
+    g.ids.push(u.id); g.menge++; g.tische.add(u.t); m.set(key, g);
   }
-  return '';
+  return [...m.values()].sort((a, b) => rang(a.a) - rang(b.a));
 }
+const kurzliste = stuecke => gruppen(stuecke, ['a', 'n', 'no', 'al']).map(z => `${z.menge}× ${esc(z.n)}${z.al ? ' <span class="allergie">(ALLERGIE' + (z.no ? ': ' + esc(z.no) : '') + ')</span>' : z.no ? ` (${esc(z.no)})` : ''}`).join(', ');
+const namen = stuecke => [...new Set(stuecke.map(u => u.v))].map(esc).join(' und ');
 
 /* ---------- Bestellung ändern ---------- */
-function dazu(t, neu, menge = 1) {
-  const liste = S.tische[t] || (S.tische[t] = []);
-  const gleich = liste.find(z => z.artikel === neu.artikel && z.name === neu.name && z.preis === neu.preis &&
-    !!z.abgegeben === !!neu.abgegeben && (z.notiz || '') === (neu.notiz || '') && !!z.allergie === !!neu.allergie);
-  if (gleich) gleich.menge += menge;
-  else liste.push({ id: S.nr++, artikel: neu.artikel, name: neu.name, preis: neu.preis, menge,
-    notiz: neu.notiz || '', allergie: !!neu.allergie, abgegeben: !!neu.abgegeben });
-}
-function weg(t, id, menge = 1) {
-  const z = zeilen(t).find(z => z.id === id);
-  if (!z) return;
-  z.menge -= menge;
-  if (z.menge <= 0) S.tische[t] = zeilen(t).filter(x => x !== z);
-  if (!zeilen(t).length) delete S.tische[t];
-}
-const neueMenge = (t, passt) => stueck(zeilen(t).filter(z => !z.abgegeben && passt(z.artikel)));
+const dazu = (t, x, menge = 1) => Object.fromEntries(Array.from({ length: menge }, () => [pf('p/' + neueId()), stueckAus({ ...x, t, g: S.geraet, v: S.name })]));
+const loeschen = ids => Object.fromEntries(ids.map(id => [pf('p/' + id), null]));
+const meineNeuen = (t, passt) => vonTisch(t).filter(u => meins(u) && !u.ab && passt(u.a));
 function einsWeniger(t, artikel) {
-  const k = zeilen(t).filter(z => z.artikel === artikel && !z.abgegeben);
-  const z = k.find(z => !z.notiz && !z.allergie) || k[0];
-  if (z) weg(t, z.id);
+  const k = meineNeuen(t, a => a === artikel).reverse();
+  const u = k.find(u => !u.no && !u.al) || k[0];
+  return u ? loeschen([u.id]) : {};
 }
 
 /* ---------- Ansichten ---------- */
 let tippen = '';        // Ziffern auf der Tischwahl
 let tippHinweis = '';
 let reiter = 0;
-let gewaehlt = {};      // Kassieren: Zeilen-ID -> Menge
+let gewaehlt = new Set(); // Kassieren: ausgewählte Stücke
 let zeitraum = 'heute';
+let wessen = 'ich';     // Ausschank: ich, alle oder Reihennummer
 
 const weg_ = () => location.hash.replace(/^#/, '').split('/');
 const geh = h => { location.hash = h; };
@@ -120,8 +351,9 @@ function zeichnen() {
   let html;
   if (seite === 'alle') html = seiteAlle();
   else if (!S.abend) html = seiteStart();
-  else if (seite === 't' && t >= 1 && t <= ANZAHL_TISCHE) html = unter === 'k' ? seiteKassieren(t) : seiteTisch(t);
-  else if (seite === 'abgeben') html = seiteAbgeben();
+  else if (seite === 't' && t >= 1 && t <= ANZAHL_TISCHE) html = unter === 'k' ? seiteKassieren([t], 't/' + t) : seiteTisch(t);
+  else if (seite === 'r' && t >= 1 && t <= REIHE.length) html = unter === 'k' ? seiteKassieren(REIHE[t - 1], 'r/' + t, t) : seiteReihe(t);
+  else if (seite === 'ausschank') html = seiteAusschank();
   else if (seite === 'abend') html = seiteAbend();
   else html = seiteTische();
 
@@ -133,9 +365,9 @@ function zeichnen() {
 }
 
 function nav(aktiv) {
-  const neu = offeneTische().reduce((s, t) => s + neueMenge(t, () => true), 0);
+  const neu = O.filter(u => meins(u) && !u.ab).length;
   const k = (h, text) => `<button data-a="geh" data-v="${h}" ${aktiv === h ? 'aria-current="page"' : ''}>${text}</button>`;
-  return `<nav class="fuss nav">${k('tische', 'Tische')}${k('abgeben', 'Abgeben' + (neu ? ` <span class="marke">${neu}</span>` : ''))}${k('abend', 'Mein Abend')}</nav>`;
+  return `<nav class="fuss nav">${k('tische', 'Tische')}${k('ausschank', 'Ausschank' + (neu ? ` <span class="marke">${neu}</span>` : ''))}${k('abend', 'Mein Abend')}</nav>`;
 }
 const kopf = (titel, rechts = '', zurueck = '', drunter = '') => `<header class="kopf"><div class="kopfzeile">
   ${zurueck ? `<button class="zurueck" data-a="geh" data-v="${zurueck}" aria-label="Zurück">‹</button>` : ''}
@@ -146,6 +378,10 @@ function seiteStart() {
       <h1>Bedienung</h1><p class="leise">Burschentheater Großaitingen</p></header><main>
     <label class="feld" for="name">Dein Name</label>
     <input id="name" autocomplete="off" maxlength="30" value="${esc(S.name)}">
+    ${SERVER && !S.team ? `<label class="feld" for="code">Team-Code</label>
+      <input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="200" placeholder="z. B. ABCD EFGH JKLM">
+      <p class="leise" style="margin-top:6px">Damit sehen alle Handys dieselben Bestellungen.</p>` : ''}
+    <p class="hinweis" id="starthinweis"></p>
     <div class="knoepfe"><button class="haupt" data-a="abendStarten">Abend starten</button></div>
     <button class="breit" style="margin-top:10px" data-a="geh" data-v="alle">Übersicht aller Bedienungen</button>
     ${S.archiv.length ? '<p class="leise" style="margin-top:16px">Deine früheren Abende bleiben gespeichert.</p>' : ''}
@@ -154,26 +390,50 @@ function seiteStart() {
 
 function seiteTische() {
   const alt = Date.now() - S.abend.start > 12 * 3600e3;
-  const offen = offeneTische();
   const taste = z => `<button data-a="ziffer" data-v="${z}">${z}</button>`;
-  return `${kopf('Tische', `<span class="leise">${esc(S.name)}</span>`)}<main>
+  const k = (v, text) => `<button data-a="ansicht" data-v="${v}" aria-pressed="${S.ansicht === v}">${text}</button>`;
+  const tisch = t => {
+    const u = vonTisch(t);
+    return `<button class="${u.length ? 'belegt' : ''} ${u.some(x => !x.ab) ? 'neu' : ''}" data-a="geh" data-v="t/${t}" aria-label="Tisch ${t}${u.length ? ', offen ' + euro(summe(u)) : ''}"><b>${t}</b>${u.length ? `<span class="zahl">${Math.round(summe(u) / 100)} €</span>` : ''}</button>`;
+  };
+  const offen = tischeAus(O);
+  return `${kopf('Tische', `<span class="leise">${esc(S.name)}</span>`, '', `<div class="reiter">${k('reihen', 'Reihen')}${k('nummer', 'Nummer eintippen')}</div>`)}<main>
     ${alt ? `<div class="zeile" style="margin-bottom:8px"><span class="name">Es läuft noch der Abend vom ${datum(S.abend.start)}.</span><button data-a="abendEnde">Neuer Abend</button></div>` : ''}
+    ${S.ansicht === 'reihen' ? REIHE.map((r, i) => {
+      const u = O.filter(x => r.includes(x.t));
+      return `<section class="reihe"><button class="reihenkopf" data-a="geh" data-v="r/${i + 1}"><b>Reihe ${i + 1}</b><span class="zahl">${u.length ? euro(summe(u)) : ''} ›</span></button>
+        <div class="tischreihe">${r.map(tisch).join('')}</div></section>`;
+    }).join('') : `
     <div class="anzeige" aria-live="polite">${tippen || '<span class="leer">Tischnummer eintippen</span>'}</div>
     <div class="hinweis">${tippHinweis}</div>
     <div class="tasten">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(taste).join('')}
       <button data-a="ziffer" data-v="weg" aria-label="Letzte Ziffer löschen">⌫</button>${taste(0)}
       <button class="haupt" data-a="tischAuf" ${tippen ? '' : 'disabled'}>Öffnen</button></div>
     ${offen.length ? `<h2>Offene Tische</h2><div class="offen">${offen.map(t => `
-      <button class="${neueMenge(t, () => true) ? 'neu' : ''}" data-a="geh" data-v="t/${t}"><b>${t}</b><span class="leise zahl">${euro(summe(zeilen(t)))}</span></button>`).join('')}</div>` : ''}
+      <button class="${vonTisch(t).some(u => !u.ab) ? 'neu' : ''}" data-a="geh" data-v="t/${t}"><b>${t}</b><span class="leise zahl">${euro(summe(vonTisch(t)))}</span></button>`).join('')}</div>` : ''}`}
   </main>${nav('tische')}`;
 }
 
+function seiteReihe(r) {
+  const tische = REIHE[r - 1], u = O.filter(x => tische.includes(x.t));
+  const block = t => {
+    const x = vonTisch(t), neu = x.filter(y => !y.ab), alt = x.filter(y => y.ab);
+    return `<button class="wahl" data-a="geh" data-v="t/${t}"><b class="tischnr">${t}</b><span class="name">${!x.length ? '<span class="leise">nichts offen</span>' :
+      (neu.length ? `<span class="art">Neu</span> ${kurzliste(neu)} <span class="wer">${namen(neu)}</span>` : '') + (neu.length && alt.length ? '<br>' : '') +
+      (alt.length ? `<span class="art bestellt">Bestellt</span> ${kurzliste(alt)} <span class="wer">${namen(alt)}</span>` : '')}</span>${x.length ? `<span class="zahl">${euro(summe(x))}</span>` : ''}</button>`;
+  };
+  return `${kopf('Reihe ' + r, `<b class="zahl">${euro(summe(u))}</b>`, 'tische', `<p class="leise">Tisch ${tische[0]} bis ${tische[tische.length - 1]}. Antippen zum Bestellen.</p>`)}
+    <main><div class="liste">${tische.map(block).join('')}</div></main>
+    <div class="fuss"><button data-a="geh" data-v="ausschank">Ausschank</button>
+    <button class="haupt" data-a="geh" data-v="r/${r}/k" ${u.length ? '' : 'disabled'}>Kassieren</button></div>`;
+}
+
 // Lange Woerter auf den Kacheln an der richtigen Stelle trennen
-const trennen = s => esc(s).replace(/(schmalz|brot|schorle|suppe|streifen)/g, '&shy;$1');
+const trennen = s => esc(s).replace(/(schmalz|brot|schorle|suppe|streifen|patzen)/g, '&shy;$1');
 function kachel(t, p) {
   const s = sorten(p.id);
-  const n = neueMenge(t, a => s.some(x => x.id === a));
-  const aus = s.every(x => S.aus[x.id]);
+  const n = meineNeuen(t, a => s.some(x => x.id === a)).length;
+  const aus = s.every(x => ausverkauft(x.id));
   const preise = [...new Set(s.map(x => x.preis))];
   const preis = (preise.length > 1 ? 'ab ' : '') + euro(Math.min(...preise));
   return `<div class="kachel ${n ? 'drin' : ''} ${aus ? 'aus' : ''}">
@@ -184,87 +444,92 @@ function kachel(t, p) {
 }
 
 function seiteTisch(t) {
-  const z = zeilen(t), neu = neueMenge(t, () => true);
-  const namen = [...KARTE.map(r => r.reiter), 'Bestellt'];
-  const tabs = `<div class="reiter">${namen.map((n, i) => `<button data-a="reiter" data-v="${i}" aria-pressed="${reiter === i}">${n}${i === KARTE.length && z.length ? ` <span class="zahl">(${stueck(z)})</span>` : ''}</button>`).join('')}</div>`;
+  const z = vonTisch(t), neu = z.filter(u => meins(u) && !u.ab).length;
+  const reiterNamen = [...KARTE.map(r => r.reiter), 'Bestellt'];
+  const tabs = `<div class="reiter">${reiterNamen.map((n, i) => `<button data-a="reiter" data-v="${i}" aria-pressed="${reiter === i}">${n}${i === KARTE.length && z.length ? ` <span class="zahl">(${z.length})</span>` : ''}</button>`).join('')}</div>`;
   let inhalt;
   if (reiter < KARTE.length) {
-    inhalt = KARTE[reiter].gruppen.map(g => `${g.titel ? `<h2>${esc(g.titel)}</h2>` : ''}<div class="raster">${g.produkte.map(p => kachel(t, p)).join('')}</div>`).join('') +
+    const andere = z.filter(u => !meins(u));
+    inhalt = (andere.length ? `<button class="wahl andere" data-a="reiter" data-v="${KARTE.length}"><span class="name"><b>${namen(andere)}</b> hat hier schon: ${kurzliste(andere)}</span></button>` : '') +
+      KARTE[reiter].gruppen.map(g => `${g.titel ? `<h2>${esc(g.titel)}</h2>` : ''}<div class="raster">${g.produkte.map(p => kachel(t, p)).join('')}</div>`).join('') +
       `<button class="breit" style="margin-top:8px" data-a="sonstiges">Sonstiges mit eigenem Betrag</button>`;
   } else {
-    const zeile = x => `<div class="zeile"><span class="name">${esc(x.name)}${notiz(x)}<span class="leise zahl">${euro(x.preis * x.menge)}</span></span>
-      ${x.abgegeben ? '' : `<button data-a="notiz" data-v="${x.id}">Notiz</button>`}
-      <button class="rund" data-a="zeileMinus" data-v="${x.id}" aria-label="weniger">−</button><span class="menge zahl">${x.menge}</span>
-      ${x.abgegeben ? '' : `<button class="rund" data-a="zeilePlus" data-v="${x.id}" aria-label="mehr">+</button>`}</div>`;
-    const a = z.filter(x => !x.abgegeben), b = z.filter(x => x.abgegeben);
-    inhalt = !z.length ? '<p class="leise">Noch nichts bestellt.</p>' :
-      (a.length ? `<h2>Neu, noch nicht abgegeben</h2><div class="liste">${a.map(zeile).join('')}</div>` : '') +
-      (b.length ? `<h2>Abgegeben, noch nicht kassiert</h2><div class="liste">${b.map(zeile).join('')}</div>` : '') +
-      `<button class="breit gefahr" style="margin-top:20px" data-a="leeren">Tisch leeren</button>`;
+    const zeile = x => `<div class="zeile"><span class="name">${esc(x.n)}${notiz(x) || '<br>'}<span class="leise zahl">${euro(x.p * x.menge)}</span>${meins(x) ? '' : ` <span class="wer">${esc(x.v)}</span>`}</span>
+      ${x.ab ? '' : `<button data-a="notiz" data-v="${esc(x.key)}">Notiz</button>`}
+      <button class="rund" data-a="zeileMinus" data-v="${esc(x.key)}" aria-label="weniger">−</button><span class="menge zahl">${x.menge}</span>
+      ${x.ab ? '' : `<button class="rund" data-a="zeilePlus" data-v="${esc(x.key)}" aria-label="mehr">+</button>`}</div>`;
+    const g = gruppen(z), a = g.filter(x => !x.ab), b = g.filter(x => x.ab);
+    const bezahlt = zahlungen().filter(x => x.posten.some(u => u.t === t)).reverse();
+    inhalt = (!z.length ? '<p class="leise">Hier ist nichts offen.</p>' : '') +
+      (a.length ? `<h2>Neu, noch nicht am Ausschank bestellt</h2><div class="liste">${a.map(zeile).join('')}</div>` : '') +
+      (b.length ? `<h2>Bestellt, noch nicht kassiert</h2><div class="liste">${b.map(zeile).join('')}</div>` : '') +
+      (bezahlt.length ? `<h2>Schon bezahlt</h2><div class="liste">${bezahlt.map(x => { const u = x.posten.filter(u => u.t === t);
+        return `<div class="zeile"><span class="name">${kurzliste(u)}<br><span class="leise">${uhr(x.zeit)} Uhr bei ${esc(x.v)}</span></span><span class="zahl leise">${euro(summe(u))}</span></div>`; }).join('')}</div>` : '') +
+      (z.length ? `<button class="breit gefahr" style="margin-top:20px" data-a="leeren">Tisch leeren</button>` : '');
   }
-  return `${kopf('Tisch ' + t, `<b class="zahl">${euro(summe(z))}</b>`, 'tische', `<p class="leise">${platz(t)}</p>${tabs}`)}
+  return `${kopf('Tisch ' + t, `<b class="zahl">${euro(summe(z))}</b>`, S.ansicht === 'reihen' && vonReihe ? 'r/' + reiheVon(t) : 'tische', `<p class="leise">${platz(t)}</p>${tabs}`)}
     <main>${inhalt}</main>
-    <div class="fuss"><button data-a="geh" data-v="abgeben" ${neu ? '' : 'disabled'}>Abgeben${neu ? ` <span class="marke">${neu}</span>` : ''}</button>
+    <div class="fuss"><button data-a="geh" data-v="ausschank" ${neu ? '' : 'disabled'}>Ausschank${neu ? ` <span class="marke">${neu}</span>` : ''}</button>
     <button class="haupt" data-a="geh" data-v="t/${t}/k" ${z.length ? '' : 'disabled'}>Kassieren</button></div>`;
 }
-const notiz = z => z.notiz || z.allergie ? `<span class="notiz ${z.allergie ? 'allergie' : ''}">${z.allergie ? 'ALLERGIE' + (z.notiz ? ': ' : '') : ''}${esc(z.notiz)}</span>` : '';
+const notiz = z => z.no || z.al ? `<span class="notiz ${z.al ? 'allergie' : ''}">${z.al ? 'ALLERGIE' + (z.no ? ': ' : '') : ''}${esc(z.no || '')}</span>` : '';
 
-function seiteAbgeben() {
-  const neu = [], unterwegs = [];
-  for (const t of offeneTische()) for (const z of zeilen(t)) (z.abgegeben ? unterwegs : neu).push({ ...z, tisch: t });
-  // gleiche Sachen über alle Tische zusammenzählen, Notizen bleiben getrennt
-  const zusammen = new Map();
-  for (const z of neu) {
-    const k = [z.allergie ? 1 : 0, z.artikel, z.name, z.notiz].join('|');
-    const e = zusammen.get(k) || { ...z, menge: 0, tische: new Set() };
-    e.menge += z.menge; e.tische.add(z.tisch); zusammen.set(k, e);
-  }
-  const alle = [...zusammen.values()].sort((a, b) => b.allergie - a.allergie || rang(a.artikel) - rang(b.artikel));
-  const proTisch = (liste, ziel) => [...new Set(liste.map(z => z.tisch))].map(t => `
-    <button class="wahl" data-a="geh" data-v="t/${t}${ziel}"><b style="min-width:70px;white-space:nowrap">Tisch ${t}</b><span>${liste.filter(z => z.tisch === t).sort((a, b) => rang(a.artikel) - rang(b.artikel))
-      .map(z => `${z.menge}× ${esc(z.name)}${z.allergie ? ' <span class="allergie">(ALLERGIE' + (z.notiz ? ': ' + esc(z.notiz) : '') + ')</span>' : z.notiz ? ` (${esc(z.notiz)})` : ''}`).join(', ')}</span></button>`).join('');
-  return `${kopf('Abgeben')}<main>
-    ${alle.length ? `<div class="liste vorlesen">${alle.map(z => `<div class="zeile ${z.allergie ? 'kasten-rot' : ''}"><span class="menge zahl">${z.menge}</span>
-        <span class="name">${esc(z.name)}${notiz(z)}${z.allergie ? `<span class="leise">Tisch ${[...z.tische].join(', ')}</span>` : ''}</span></div>`).join('')}</div>
-      <h2>Neu, nach Tisch</h2><div class="liste">${proTisch(neu, '')}</div>`
-    : '<p class="leise">Nichts Neues zum Abgeben.</p>'}
+/* Alles Neue über alle Tische zusammengezählt, zum Vorlesen am Ausschank */
+const passtWessen = u => wessen === 'alle' || (wessen === 'ich' ? meins(u) : reiheVon(u.t) === Number(wessen));
+function seiteAusschank() {
+  const neuAlle = O.filter(u => !u.ab);
+  const reihen = [...new Set(neuAlle.map(u => reiheVon(u.t)))].sort((a, b) => a - b);
+  if (wessen !== 'ich' && wessen !== 'alle' && !reihen.includes(Number(wessen))) reihen.push(Number(wessen));
+  const chip = (v, text, n) => `<button data-a="wessen" data-v="${v}" aria-pressed="${wessen === String(v)}">${text}${n ? ` <span class="zahl">(${n})</span>` : ''}</button>`;
+  const wahl = O.some(u => !meins(u)) || wessen !== 'ich' ? `<div class="chips" style="margin-bottom:12px">${chip('ich', 'Von mir', neuAlle.filter(meins).length)}${reihen.map(r => chip(r, 'Reihe ' + r, neuAlle.filter(u => reiheVon(u.t) === r).length)).join('')}${chip('alle', 'Alle', neuAlle.length)}</div>` : '';
+  const neu = neuAlle.filter(passtWessen), unterwegs = O.filter(u => u.ab && passtWessen(u));
+  const alle = gruppen(neu, ['al', 'a', 'n', 'no']).sort((a, b) => !!b.al - !!a.al);
+  const proTisch = (liste, ziel) => tischeAus(liste).map(t => { const u = liste.filter(x => x.t === t); return `
+    <button class="wahl" data-a="geh" data-v="t/${t}${ziel}"><b style="min-width:70px;white-space:nowrap">Tisch ${t}</b><span>${kurzliste(u)}${u.every(meins) ? '' : ` <span class="wer">${namen(u)}</span>`}</span></button>`; }).join('');
+  return `${kopf('Ausschank', neu.length ? `<b class="zahl">${neu.length} Stück</b>` : '')}<main>${wahl}
+    ${alle.length ? `<h2 style="margin-top:0">Alles zusammen bestellen</h2><div class="liste vorlesen">${alle.map(z => `<div class="zeile ${z.al ? 'kasten-rot' : ''}"><span class="menge zahl">${z.menge}</span>
+        <span class="name">${esc(z.n)}${notiz(z)}${z.al ? `<span class="leise">${tischText([...z.tische])}</span>` : ''}</span></div>`).join('')}</div>
+      <h2>Wohin es kommt</h2><div class="liste">${proTisch(neu, '')}</div>`
+    : '<p class="leise">Nichts Neues zum Bestellen.</p>'}
     ${unterwegs.length ? `<h2>Zum Bringen und Kassieren</h2><div class="liste">${proTisch(unterwegs, '/k')}</div>` : ''}
-  </main><div class="unten">${alle.length ? '<button class="haupt" data-a="abgegeben">Alles abgegeben</button>' : ''}${nav('abgeben')}</div>`;
+  </main><div class="unten">${alle.length ? '<button class="haupt" data-a="bestellt">Alles bestellt</button>' : ''}${nav('ausschank')}</div>`;
 }
 
-function auswahlZeilen(t) {
-  return zeilen(t).filter(z => gewaehlt[z.id]).map(z => ({ ...z, menge: Math.min(gewaehlt[z.id], z.menge) }));
-}
-function seiteKassieren(t) {
-  const z = zeilen(t).slice().sort((a, b) => rang(a.artikel) - rang(b.artikel));
-  if (!z.length) return `${kopf('Tisch ' + t, '', 't/' + t)}<main><p class="leise">Hier ist nichts offen.</p></main>`;
-  const a = z.filter(x => x.abgegeben), b = z.filter(x => !x.abgegeben);
-  const wahl = auswahlZeilen(t);
+const auswahl = () => O.filter(u => gewaehlt.has(u.id));
+const zahlGruppen = stuecke => gruppen(stuecke, ['t', 'a', 'n', 'p', 'no', 'al', 'ab']);
+function seiteKassieren(tische, zurueck, reihe = 0) {
+  const titel = reihe ? 'Reihe ' + reihe : 'Tisch ' + tische[0];
+  const z = O.filter(u => tische.includes(u.t));
+  if (!z.length) return `${kopf(titel, '', zurueck)}<main><p class="leise">Hier ist nichts offen.</p></main>`;
+  const wahl = auswahl();
   const zeile = x => {
-    const n = Math.min(gewaehlt[x.id] || 0, x.menge);
-    return `<div class="wahlzeile"><button class="wahl ${n ? 'an' : ''}" data-a="waehlen" data-v="${x.id}">
+    const n = x.ids.filter(id => gewaehlt.has(id)).length;
+    return `<div class="wahlzeile"><button class="wahl ${n ? 'an' : ''}" data-a="waehlen" data-v="${esc(x.key)}">
       <b class="zahl" style="min-width:58px">${x.menge > 1 ? `${n} von ${x.menge}` : n ? '✓' : '1×'}</b>
-      <span class="name" style="flex:1">${esc(x.name)}${notiz(x)}</span><span class="zahl leise">${euro(x.preis)}</span></button>
-      ${x.menge > 1 && n ? `<button class="rund" data-a="abwaehlen" data-v="${x.id}" aria-label="eins weniger">−</button>` : ''}</div>`;
+      <span class="name" style="flex:1">${esc(x.n)}${notiz(x)}${reihe && !x.ab ? '<span class="leise">noch nicht am Ausschank bestellt</span>' : ''}</span><span class="zahl leise">${euro(x.p)}</span></button>
+      ${x.menge > 1 && n ? `<button class="rund" data-a="abwaehlen" data-v="${esc(x.key)}" aria-label="eins weniger">−</button>` : ''}</div>`;
   };
-  const beide = a.length && b.length;
-  return `${kopf('Tisch ' + t, `<span class="leise">offen</span> <b class="zahl">${euro(summe(z))}</b>`, 't/' + t)}<main>
-    <p class="leise" style="margin-bottom:8px">Antippen, was dieser Gast zahlt.</p>
-    <button class="breit" data-a="alles" style="margin-bottom:12px">${beide ? 'Alles Abgegebene auswählen' : 'Alles auswählen'}</button>
-    ${a.length ? `<div class="liste">${a.map(zeile).join('')}</div>` : ''}
-    ${b.length ? `<h2>Noch nicht abgegeben</h2><div class="liste">${b.map(zeile).join('')}</div>` : ''}
+  const a = z.filter(x => x.ab), b = z.filter(x => !x.ab);
+  const inhalt = reihe ? tischeAus(z).map(t => { const u = z.filter(x => x.t === t); return `<div class="tischkopf"><h2>Tisch ${t}</h2><button data-a="alles" data-v="${t}">Ganzer Tisch</button></div><div class="liste">${zahlGruppen(u).map(zeile).join('')}</div>`; }).join('')
+    : `<button class="breit" data-a="alles" data-v="${tische[0]}" style="margin-bottom:12px">${a.length && b.length ? 'Alles Bestellte auswählen' : 'Alles auswählen'}</button>
+      ${a.length ? `<div class="liste">${zahlGruppen(a).map(zeile).join('')}</div>` : ''}
+      ${b.length ? `<h2>Noch nicht am Ausschank bestellt</h2><div class="liste">${zahlGruppen(b).map(zeile).join('')}</div>` : ''}
+      ${O.some(u => u.t !== tische[0] && reiheVon(u.t) === reiheVon(tische[0])) ? `<button class="breit" style="margin-top:20px" data-a="zurReihe" data-v="${reiheVon(tische[0])}">Gruppe sitzt an mehreren Tischen</button>` : ''}`;
+  return `${kopf(titel, `<span class="leise">offen</span> <b class="zahl">${euro(summe(z))}</b>`, zurueck)}<main>
+    <p class="leise" style="margin-bottom:8px">Antippen, was ${reihe ? 'zusammen gezahlt wird, auch über mehrere Tische' : 'dieser Gast zahlt'}.</p>
+    ${inhalt}
   </main><div class="fuss"><button class="haupt" data-a="zahlen" ${wahl.length ? '' : 'disabled'}>${wahl.length ? `<span class="zahl">${euro(summe(wahl))}</span> kassieren` : 'Nichts ausgewählt'}</button></div>`;
 }
 
 /* ---------- Statistik ---------- */
-function auswerten(zahlungen) {
+function auswerten(liste0) {
   const arten = new Map();
   let umsatz = 0, trinkgeld = 0, stueck = 0;
-  for (const z of zahlungen) {
-    umsatz += z.summe; trinkgeld += z.trinkgeld;
-    for (const p of z.posten) {
-      const e = arten.get(p.artikel) || { artikel: p.artikel, name: p.artikel === 'sonstiges' ? 'Sonstiges' : (ARTIKEL.get(p.artikel) || p).name, menge: 0, betrag: 0 };
-      stueck += p.menge; e.menge += p.menge; e.betrag += p.menge * p.preis; arten.set(p.artikel, e);
+  for (const z of liste0) {
+    umsatz += z.summe; trinkgeld += S.trink[z.id] || 0;
+    for (const u of Object.values(z.posten || {})) {
+      const e = arten.get(u.a) || { artikel: u.a, name: u.a === 'sonstiges' ? 'Sonstiges' : (ARTIKEL.get(u.a) || { name: u.n }).name, menge: 0, betrag: 0 };
+      stueck++; e.menge++; e.betrag += u.p; arten.set(u.a, e);
     }
   }
   const liste = [...arten.values()].sort((a, b) => rang(a.artikel) - rang(b.artikel));
@@ -288,48 +553,41 @@ const tabelleVerkauft = (liste, betrag = true) => `<table><thead><tr class="leis
   const zeile = (name, e, k) => `<tr class="${k}"><td>${esc(name)}</td><td class="zahl">${k.includes('unter') ? e.menge : `<b>${e.menge}</b>`}</td>${betrag ? `<td class="zahl">${euro(e.betrag)}</td>` : ''}</tr>`;
   return zeile(p.name, p, p.sorten.length ? 'gruppe' : '') + p.sorten.map((s, i) => zeile(s.kurz, s, 'unter' + (i === p.sorten.length - 1 ? ' letzte' : ''))).join('');
 }).join('')}</tbody></table>`;
+const eigeneAbende = () => [...S.archiv.map(a => ({ ...a, zahlungen: Object.entries(a.zahlungen).map(([id, z]) => ({ id, ...z })) })),
+  ...(S.abend ? [{ tag: S.abend.tag, name: S.name, zahlungen: eigeneZahlungen() }] : [])].sort((a, b) => (a.tag < b.tag ? -1 : 1));
 function seiteAbend() {
   const heute = zeitraum === 'heute';
-  const abende = eigeneAbende();
-  const w = auswerten(heute ? S.zahlungen : abende.flatMap(a => a.zahlungen));
-  const offen = offeneTische();
+  const abende = eigeneAbende(), eigene = eigeneZahlungen();
+  const w = auswerten(heute ? eigene : abende.flatMap(a => a.zahlungen));
+  const offen = tischeAus(O.filter(meins));
+  const aus = Object.keys(abendDaten().aus || {}).length;
   const tabs = `<div class="reiter"><button data-a="zeitraum" data-v="heute" aria-pressed="${heute}">Dieser Abend</button><button data-a="zeitraum" data-v="alle" aria-pressed="${!heute}">Alle Abende</button></div>`;
   return `${kopf(esc(S.name), `<span class="leise">${heute ? datum(S.abend.start) : abende.length + (abende.length === 1 ? ' Abend' : ' Abende')}</span>`, '', tabs)}<main>
     <div class="werte">
       <div class="gross"><span class="leise">Umsatz für den Kassierer</span><b class="zahl">${euro(w.umsatz)}</b>
-        ${heute && offen.length ? `<span class="notiz">Noch nicht kassiert: Tisch ${offen.join(', ')}</span>` : ''}</div>
+        ${heute && offen.length ? `<span class="notiz">Von dir noch offen: ${tischText(offen)}</span>` : ''}</div>
       <div><span class="leise">Trinkgeld</span><b class="zahl">${euro(w.trinkgeld)}</b></div>
       <div><span class="leise">Verkaufte Stück</span><b class="zahl">${w.stueck}</b></div>
     </div>
-    <div class="liste" style="margin-top:10px">
-      <button data-a="code" data-v="${S.abend.start}" ${S.zahlungen.length ? '' : 'disabled'}>Meinen Abend für die Übersicht zeigen</button>
-      <button data-a="geh" data-v="alle">Übersicht aller Bedienungen</button></div>
+    <button class="breit" style="margin-top:10px" data-a="geh" data-v="alle">Übersicht aller Bedienungen</button>
     <h2>Verkauft</h2>
     ${w.liste.length ? tabelleVerkauft(w.liste) : '<p class="leise">Noch nichts kassiert.</p>'}
-    ${heute ? `${S.zahlungen.length ? `<h2>Letzte Zahlungen</h2><div class="liste">${S.zahlungen.slice(-5).reverse().map(z =>
-      `<div class="zeile"><span class="name">Tisch ${z.tisch}, ${uhr(z.zeit)} Uhr<br><span class="zahl">${euro(z.summe)}</span></span><button data-a="storno" data-v="${z.id}">Zurücknehmen</button></div>`).join('')}</div>` : ''}
+    ${heute ? `${eigene.length ? `<h2>Letzte Zahlungen</h2><div class="liste">${eigene.slice(-5).reverse().map(z =>
+      `<div class="zeile"><span class="name">${tischText(tischeAus(z.posten))}, ${uhr(z.zeit)} Uhr<br><span class="zahl">${euro(z.summe)}</span></span><button data-a="storno" data-v="${z.id}">Zurücknehmen</button></div>`).join('')}</div>` : ''}
       <h2>Einstellungen</h2><div class="liste">
-        <button data-a="ausverkauft">Ausverkauft markieren${Object.keys(S.aus).length ? ` (${Object.keys(S.aus).length})` : ''}</button>
+        ${SERVER ? `<button data-a="team">${S.team ? 'Team-Code zeigen' : 'Mit dem Team verbinden'}</button>` : ''}
+        <button data-a="ausverkauft">Ausverkauft markieren${aus ? ` (${aus})` : ''}</button>
         <button data-a="abendEnde">Abend beenden</button>
-        <button class="gefahr" data-a="allesLoeschen">Alle Daten löschen</button></div>`
+        ${S.team ? '<button class="gefahr" data-a="testLoeschen">Diesen Abend bei allen löschen</button>' : ''}
+        <button class="gefahr" data-a="allesLoeschen">${S.team ? 'Dieses Handy zurücksetzen' : 'Alle Daten löschen'}</button></div>`
     : `<h2>Abende</h2><table><thead><tr class="leise"><th>Tag</th><th>Stück</th><th>Umsatz</th></tr></thead><tbody>${abende.slice().reverse().map(a => {
-        const e = auswerten(a.zahlungen); return `<tr><td>${datum(a.start)}</td><td class="zahl">${e.stueck}</td><td class="zahl">${euro(e.umsatz)}</td></tr>`; }).join('')}</tbody></table>`}
+        const e = auswerten(a.zahlungen); return `<tr><td>${tagName(a.tag)}</td><td class="zahl">${e.stueck}</td><td class="zahl">${euro(e.umsatz)}</td></tr>`; }).join('')}</tbody></table>`}
   </main>${nav('abend')}`;
 }
 
-/* ---------- Übersicht aller Bedienungen ----------
-   Die Handys sind nicht verbunden. Jede Bedienung zeigt ihren Abend als QR-Code (oder schickt ihn als Link),
-   das andere Handy öffnet damit die App und merkt sich die Zahlen. Trinkgeld und Tische sind nicht dabei. */
-const eigeneAbende = () => [...S.archiv, ...(S.abend ? [{ start: S.abend.start, name: S.name, stand: S.stand, zahlungen: S.zahlungen }] : [])];
-function eigenerEintrag(a) {
-  const w = auswerten(a.zahlungen);
-  return { geraet: S.geraet, name: a.name || S.name, start: a.start, stand: a.stand || a.zahlungen[a.zahlungen.length - 1].zeit,
-    umsatz: w.umsatz, mengen: Object.fromEntries(w.liste.map(e => [e.artikel, e.menge])) };
-}
-const alleAbende = () => [...eigeneAbende().filter(a => a.zahlungen.length).map(eigenerEintrag), ...Object.values(S.fremd)];
-const personId = e => e.geraet + '|' + e.name.toLowerCase();
-// Nach Mitternacht zählt noch zum Abend davor
-const tagVon = e => { const d = new Date(e.start - 6 * 3600e3); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+/* ---------- Übersicht aller Bedienungen ---------- */
+const alleAbende = () => Object.entries(D.s || {}).flatMap(([tag, e]) => Object.entries(e).filter(([, x]) => x && x.mengen).map(([geraet, x]) => ({ tag, geraet, ...x, name: String(x.name || 'Bedienung') })));
+const personId = e => e.name.trim().toLowerCase();
 const tagName = t => new Date(t + 'T12:00').toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' });
 const alsListe = mengen => Object.entries(mengen).map(([artikel, menge]) => ({ artikel, menge,
   name: artikel === 'sonstiges' ? 'Sonstiges' : (ARTIKEL.get(artikel) || { name: 'Nicht mehr auf der Karte' }).name }));
@@ -338,7 +596,7 @@ function personen(abende) {
   const m = new Map();
   for (const e of abende) {
     const id = personId(e);
-    const p = m.get(id) || { id, name: e.name, eigen: e.geraet === S.geraet, umsatz: 0, stueck: 0, mengen: {}, abende: [] };
+    const p = m.get(id) || { id, name: e.name, umsatz: 0, stueck: 0, mengen: {}, abende: [] };
     p.umsatz += e.umsatz; p.abende.push(e);
     for (const [a, n] of Object.entries(e.mengen)) { p.mengen[a] = (p.mengen[a] || 0) + n; p.stueck += n; }
     m.set(id, p);
@@ -359,9 +617,10 @@ const KRONE = '<svg class="krone" viewBox="0 0 24 18" aria-hidden="true"><path d
 const beste = r => r.leute.filter(l => l.menge === r.leute[0].menge);
 
 let tagWahl = 'alle';
-const gefiltert = () => alleAbende().filter(e => tagWahl === 'alle' || tagVon(e) === tagWahl);
+const gefiltert = () => alleAbende().filter(e => tagWahl === 'alle' || e.tag === tagWahl);
+const tageVon = p => new Set(p.abende.map(e => e.tag)).size;
 function seiteAlle() {
-  const tage = [...new Set(alleAbende().map(tagVon))].sort();
+  const tage = [...new Set(alleAbende().map(e => e.tag))].sort();
   if (!tage.includes(tagWahl)) tagWahl = 'alle';
   const leute = personen(gefiltert());
   const knopf = (v, text) => `<button data-a="tag" data-v="${v}" aria-pressed="${tagWahl === v}">${text}</button>`;
@@ -371,16 +630,13 @@ function seiteAlle() {
       <div><span class="leise">Umsatz</span><b class="zahl">${euro(leute.reduce((s, p) => s + p.umsatz, 0))}</b></div>
       <div><span class="leise">Verkaufte Stück</span><b class="zahl">${leute.reduce((s, p) => s + p.stueck, 0)}</b></div></div>
     <h2>Bedienungen</h2><div class="liste">${leute.map(p => `<button class="wahl" data-a="person" data-v="${esc(p.id)}"><span class="name"><b>${esc(p.name)}</b><br>
-      <span class="leise">${p.abende.length} ${p.abende.length === 1 ? 'Abend' : 'Abende'}</span></span>
+      <span class="leise">${tageVon(p)} ${tageVon(p) === 1 ? 'Abend' : 'Abende'}</span></span>
       <span class="rechtsb zahl"><b>${p.stueck} Stück</b><br><span class="leise">${euro(p.umsatz)}</span></span></button>`).join('')}</div>
     <h2>Wer hat am meisten verkauft?</h2><div class="liste">${rangliste(leute).map(r => `<button class="wahl" data-a="rang" data-v="${esc(r.id)}"><span class="name"><b>${esc(r.name)}</b><br>
       <span class="leise zahl">${r.menge} insgesamt</span></span>
       <span class="rechtsb">${KRONE}${beste(r).map(l => esc(l.name)).join(', ')} <b class="zahl">${r.leute[0].menge}</b></span></button>`).join('')}</div>`
     : '<p>Noch keine Zahlen da.</p>'}
-    <h2>Bedienung dazuholen</h2>
-    <p class="leise">Die Bedienung öffnet „Mein Abend“ und tippt auf „Meinen Abend für die Übersicht zeigen“. Dann mit der Kamera von diesem Handy den Code scannen. Doppelt scannen macht nichts, es zählt der neueste Stand.</p>
-    <button class="breit" style="margin-top:10px" data-a="einfuegen">Link einfügen</button>
-    ${Object.keys(S.fremd).length ? '<button class="breit gefahr" style="margin-top:10px" data-a="uebersichtLeeren">Übersicht leeren</button>' : ''}
+    ${SERVER && !S.team ? '<p class="leise" style="margin-top:16px">Ohne Team-Code siehst du hier nur dich selbst.</p>' : ''}
   </main>`;
 }
 function fensterRang(id) {
@@ -396,73 +652,33 @@ function fensterPerson(id) {
   const p = personen(gefiltert()).find(p => p.id === id);
   if (!p) return;
   fenster(() => `<h1>${esc(p.name)}</h1><p class="leise" style="margin-bottom:8px">${p.stueck} Stück, ${euro(p.umsatz)}</p>${tabelleVerkauft(alsListe(p.mengen), false)}
-    <h2>Abende</h2><div class="liste">${p.abende.slice().sort((a, b) => a.start - b.start).map(e => `<div class="zeile"><span class="name">${tagName(tagVon(e))}<br>
-      <span class="leise">letzter Stand ${uhr(e.stand)} Uhr</span></span><span class="zahl">${euro(e.umsatz)}</span>${p.eigen ? `<button data-a="code" data-v="${e.start}">Code</button>` : ''}</div>`).join('')}</div>
-    <div class="knoepfe">${p.eigen ? '' : `<button class="gefahr" data-a="personWeg" data-v="${esc(p.id)}">Entfernen</button>`}<button class="haupt" data-a="zu">Fertig</button></div>`);
+    <h2>Abende</h2><div class="liste">${p.abende.slice().sort((a, b) => (a.tag < b.tag ? -1 : 1)).map(e => `<div class="zeile"><span class="name">${tagName(e.tag)}<br>
+      <span class="leise">letzte Zahlung ${uhr(e.stand)} Uhr</span></span><span class="zahl">${euro(e.umsatz)}</span></div>`).join('')}</div>
+    <div class="knoepfe"><button class="gefahr" data-a="personWeg" data-v="${esc(p.id)}">Entfernen</button><button class="haupt" data-a="zu">Fertig</button></div>`);
 }
 
-/* Der Abend als Text im Link: 1.Handy.Beginn.Stand.Umsatz.Name.Artikel-Artikel */
-const b36 = n => Math.round(n).toString(36);
-function kuerzel(id) {
-  let h = 2166136261;
-  for (const c of id) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
-  return (h % 46656).toString(36).padStart(3, '0');
-}
-const KUERZEL = new Map([...REIHENFOLGE, 'sonstiges'].map(id => [kuerzel(id), id]));
-function codeLink(e) {
-  const artikel = Object.entries(e.mengen).map(([a, n]) => kuerzel(a) + b36(n)).join('-');
-  return location.href.split(/[?#]/)[0] + '#dazu/' + ['1', e.geraet, b36(e.start / 1000), b36(e.stand / 1000), b36(e.umsatz), encodeURIComponent(e.name.replace(/\./g, ' ').trim()), artikel].join('.');
-}
-function codeLesen(text) {
-  const m = /dazu\/1\.([a-z0-9]{8})\.([a-z0-9]{5,7})\.([a-z0-9]{5,7})\.([a-z0-9]{1,6})\.([^.\s]{1,200})\.((?:[a-z0-9]{4,6})(?:-[a-z0-9]{4,6})*)/.exec(text);
-  if (!m) return null;
-  const zahl = t => parseInt(t, 36);
-  let name;
-  try { name = decodeURIComponent(m[5]).slice(0, 30); } catch (_) { return null; }
-  const mengen = {};
-  for (const t of m[6].split('-')) { const k = t.slice(0, 3), id = KUERZEL.get(k) || '?' + k; mengen[id] = (mengen[id] || 0) + zahl(t.slice(3)); }
-  return { geraet: m[1], start: zahl(m[2]) * 1000, stand: zahl(m[3]) * 1000, umsatz: zahl(m[4]), name, mengen };
-}
-function uebernehmen(text) {
-  const e = codeLesen(text);
-  if (!e) return melden('Code nicht lesbar', 'Bitte nochmal scannen oder den Link neu schicken lassen.');
-  if (e.geraet === S.geraet) return melden('Das bist du selbst', 'Deine eigenen Abende sind in der Übersicht schon dabei.');
-  const k = e.geraet + '-' + e.start, alt = S.fremd[k];
-  if (alt && alt.stand > e.stand) return melden('Schon neuer da', `Von ${esc(e.name)} ist für diesen Abend schon ein neuerer Stand in der Übersicht.`);
-  aendern(() => { S.fremd[k] = e; }, `${e.name}, ${tagName(tagVon(e))}: übernommen`);
-}
-function linkAnnehmen() {
-  const text = location.hash;
-  try { history.replaceState(null, '', '#alle'); } catch (_) { location.hash = 'alle'; }
-  zeichnen(); uebernehmen(text);
-}
-
-let teilLink = '';
-function fensterCode(start) {
-  const a = eigeneAbende().find(a => a.start === start);
-  if (!a || !a.zahlungen.length) return;
-  const e = eigenerEintrag(a), offline = location.protocol !== 'https:';
-  teilLink = codeLink(e);
-  const bild = qrSvg(teilLink);
-  fenster(() => `<h1>${esc(e.name)}, ${tagName(tagVon(e))}</h1>
-    <p>Das Handy mit der Übersicht scannt diesen Code mit der normalen Kamera.</p><div class="qr">${bild}</div>
-    <p class="leise">Im Code stehen Name, Umsatz (${euro(e.umsatz)}) und Stückzahlen. Dein Trinkgeld steht nicht drin.</p>
-    ${offline ? '<p class="notiz" style="margin-top:8px">Scannen klappt erst, wenn die App im Internet liegt. Zum Testen geht der Link.</p>' : ''}
-    <div class="knoepfe"><button data-a="teilen">Link schicken</button><button class="haupt" data-a="zu">Fertig</button></div>`);
+function fensterTeam() {
+  if (!S.team) return fenster(() => `<h1>Mit dem Team verbinden</h1><label class="feld" for="code">Team-Code oder Team-Link</label><input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="200">
+    <p class="hinweis" id="cfehler"></p><div class="knoepfe"><button data-a="zu">Abbrechen</button><button class="haupt" data-a="teamFertig">Verbinden</button></div>`);
+  const bild = qrSvg(teamLink());
+  fenster(() => `<h1>Team-Code</h1><p class="code">${codeSchoen(S.team)}</p>
+    <p class="leise">Wer den Code hat, sieht und ändert alle Bestellungen. Nur an die Bedienungen und den Kassierer geben.</p><div class="qr">${bild}</div>
+    <div class="knoepfe"><button data-a="teilen">Link schicken</button><button class="haupt" data-a="zu">Fertig</button></div>
+    <button class="breit" style="margin-top:10px" data-a="codeAendern">Anderen Code eingeben</button>`);
 }
 async function teilen() {
-  const link = teilLink;
-  if (navigator.share) { try { await navigator.share({ title: 'Mein Abend', url: link }); return; } catch (e) { if (e.name === 'AbortError') return; } }
-  try { await navigator.clipboard.writeText(link); melden('Link kopiert', 'Du kannst ihn jetzt verschicken oder in der Übersicht unter „Link einfügen“ eintragen.'); }
+  const link = teamLink();
+  if (navigator.share) { try { await navigator.share({ title: 'KBV Bedienung', url: link }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+  try { await navigator.clipboard.writeText(link); melden('Link kopiert', 'Du kannst ihn jetzt verschicken.'); }
   catch (_) { fenster(() => `<h1>Link kopieren</h1><input readonly value="${esc(link)}"><div class="knoepfe"><button class="haupt" data-a="zu">Fertig</button></div>`); }
 }
 
 /* ---------- Fenster ---------- */
 const dlg = $('#dlg');
-let dlgZeichnen = null;
-function fenster(fn) { dlgZeichnen = fn; dlg.innerHTML = fn(); if (!dlg.open) dlg.showModal(); dlg.scrollTop = 0; }
+let dlgZeichnen = null, dlgLebt = false; // dlgLebt: Fenster ohne Eingabefelder, darf sich von außen aktualisieren
+function fenster(fn, lebt = false) { dlgZeichnen = fn; dlgLebt = lebt; dlg.innerHTML = fn(); if (!dlg.open) dlg.showModal(); dlg.scrollTop = 0; }
 const neuZeichnen = () => { if (dlg.open && dlgZeichnen) dlg.innerHTML = dlgZeichnen(); };
-const aufraeumen = () => { dlg.innerHTML = ''; dlgZeichnen = null; bestaetigt = null; };
+const aufraeumen = () => { dlg.innerHTML = ''; dlgZeichnen = null; dlgLebt = false; bestaetigt = null; };
 const zu = () => { if (dlg.open) dlg.close(); aufraeumen(); };
 // Das close-Ereignis kommt verzögert. Ist schon das nächste Fenster offen, nicht anfassen.
 dlg.addEventListener('close', () => { if (!dlg.open) aufraeumen(); });
@@ -478,19 +694,19 @@ const melden = (titel, text) => fenster(() => `<h1>${titel}</h1><p>${text}</p><d
 function fensterAuswahl(t, pid) {
   const p = PRODUKTE.get(pid);
   fenster(() => `<h1>${esc(p.name)}</h1><div class="liste">${sorten(pid).map(a => {
-    const n = neueMenge(t, x => x === a.id);
-    return `<div class="wahlzeile"><button class="wahl ${n ? 'an' : ''}" data-a="plus" data-v="${a.id}" ${S.aus[a.id] ? 'disabled' : ''}><b class="zahl" style="min-width:34px">${n ? n + '×' : ''}</b>
-      <span style="flex:1">${esc(a.kurz)}</span><span class="zahl leise">${S.aus[a.id] ? 'ausverkauft' : euro(a.preis)}</span></button>
+    const n = meineNeuen(t, x => x === a.id).length, aus = ausverkauft(a.id);
+    return `<div class="wahlzeile"><button class="wahl ${n ? 'an' : ''}" data-a="plus" data-v="${a.id}" ${aus ? 'disabled' : ''}><b class="zahl" style="min-width:34px">${n ? n + '×' : ''}</b>
+      <span style="flex:1">${esc(a.kurz)}</span><span class="zahl leise">${aus ? 'ausverkauft' : euro(a.preis)}</span></button>
       ${n ? `<button class="rund" data-a="minus" data-v="${a.id}" aria-label="eins weniger">−</button>` : ''}</div>`;
-  }).join('')}</div><button class="haupt breit" data-a="zu">Fertig</button>`);
+  }).join('')}</div><button class="haupt breit" data-a="zu">Fertig</button>`, true);
 }
 
 let N = null; // Notiz in Arbeit
-function fensterNotiz(t, id) {
-  const z = zeilen(t).find(z => z.id === id);
+function fensterNotiz(t, key) {
+  const z = gruppen(vonTisch(t)).find(z => z.key === key);
   if (!z) return;
-  N = { t, id, menge: 1, max: z.menge, text: z.notiz, allergie: z.allergie };
-  fenster(() => `<h1>Notiz zu ${esc(z.name)}</h1>
+  N = { ids: z.ids, menge: 1, max: z.menge, text: z.no || '', allergie: !!z.al };
+  fenster(() => `<h1>Notiz zu ${esc(z.n)}</h1>
     <div class="chips">${SCHNELLNOTIZEN.map(s => `<button data-a="schnellnotiz" data-v="${esc(s)}" aria-pressed="${N.text.includes(s)}">${esc(s)}</button>`).join('')}
       <button data-a="allergie" aria-pressed="${N.allergie}">Allergie</button></div>
     <label class="feld" for="notiztext">Eigene Notiz</label><input id="notiztext" maxlength="80" autocomplete="off" value="${esc(N.text)}">
@@ -507,13 +723,13 @@ function fensterSonstiges() {
 }
 
 let Z = null; // Zahlung in Arbeit
-function fensterZahlen(t) {
-  const posten = auswahlZeilen(t);
+function fensterZahlen() {
+  const posten = auswahl();
   if (!posten.length) return;
   const s = summe(posten);
-  Z = { t, posten, summe: s };
+  Z = { posten, summe: s };
   const glatt = [...new Set([Math.ceil(s / 100) * 100, Math.ceil(s / 100) * 100 + 100, Math.ceil(s / 500) * 500])].filter(x => x > s).sort((a, b) => a - b).slice(0, 3);
-  fenster(() => `<div class="summe"><span>Tisch ${t}, zu zahlen</span><b class="zahl">${euro(s)}</b></div>
+  fenster(() => `<div class="summe"><span>${tischText(tischeAus(posten))}, zu zahlen</span><b class="zahl">${euro(s)}</b></div>
     <label class="feld" for="gibt">Gast gibt</label>
     <div class="chips">${[...new Set([500, 1000, 2000, 5000, 10000].map(x => Math.ceil(s / x) * x))].sort((a, b) => a - b).map(x => `<button data-a="gibt" data-v="${x}">${x / 100} €</button>`).join('')}</div>
     <input id="gibt" inputmode="decimal" autocomplete="off" placeholder="passend">
@@ -540,9 +756,9 @@ function rechnen() {
 }
 
 function fensterAus() {
-  fenster(() => `<h1>Ausverkauft markieren</h1><p class="leise" style="margin-bottom:12px">Gilt nur auf diesem Handy.</p>
-    <div class="chips">${[...ARTIKEL.values()].map(a => `<button data-a="aus" data-v="${a.id}" aria-pressed="${!!S.aus[a.id]}">${esc(a.name)}</button>`).join('')}</div>
-    <button class="haupt breit" data-a="zu">Fertig</button>`);
+  fenster(() => `<h1>Ausverkauft markieren</h1><p class="leise" style="margin-bottom:12px">${S.team ? 'Gilt für alle Bedienungen.' : 'Gilt nur auf diesem Handy.'}</p>
+    <div class="chips">${[...ARTIKEL.values()].map(a => `<button data-a="aus" data-v="${a.id}" aria-pressed="${ausverkauft(a.id)}">${esc(a.name)}</button>`).join('')}</div>
+    <button class="haupt breit" data-a="zu">Fertig</button>`, true);
 }
 
 /* ---------- Meldung mit Rückgängig ---------- */
@@ -557,19 +773,30 @@ function toastWeg() { clearTimeout(toastUhr); $('#toast').hidden = true; vorher 
 
 /* ---------- Aktionen ---------- */
 const tischJetzt = () => Number(weg_()[1]);
+let vonReihe = false; // Tisch aus der Reihe geöffnet, dann führt Zurück wieder dorthin
+const zeileMit = v => gruppen(vonTisch(tischJetzt())).find(z => z.key === v);
 const AKTION = {
   geh: v => geh(v),
   zu: () => zu(),
   ja: () => { const f = bestaetigt; zu(); if (f) f(); },
-  rueckgaengig: () => { if (!vorher) return; S = JSON.parse(vorher); speichern(); toastWeg(); gewaehlt = {}; zeichnen(); },
+  rueckgaengig: () => { if (!vorher) return; const p = vorher; anwenden(p); toastWeg(); gewaehlt.clear(); zeichnen(); },
 
-  abendStarten: () => {
-    const name = $('#name').value.trim() || 'Bedienung';
-    aendern(() => { S.name = name; S.abend = { start: Date.now() }; });
+  abendStarten: async () => {
+    const name = $('#name').value.trim(), code = $('#code') ? $('#code').value.trim() : '';
+    const hinweis = t => { const e = $('#starthinweis'); if (e) e.textContent = t; };
+    if (!name) { hinweis('Bitte deinen Namen eintragen.'); return $('#name').focus(); }
+    if (code) { hinweis('Code wird geprüft …'); const fehler = await teamBeitreten(code, () => {}); if (fehler) return hinweis(fehler); }
+    const start = Date.now(), tag = tagAus(start);
+    S.name = name; S.abend = { start, tag };
+    // Am selben Tag schon mal beendet: dort weitermachen
+    const da = S.archiv.find(a => a.tag === tag);
+    if (da) { S.archiv = S.archiv.filter(a => a !== da); for (const [id, z] of Object.entries(da.zahlungen)) setze(S.basis, `t/${tag}/z/${id}`, z); }
+    neuBerechnen(); speichern(); verbinden(); toastWeg(); zeichnen();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     wachBleiben();
     geh('tische');
   },
+  ansicht: v => { S.ansicht = v; tippen = ''; tippHinweis = ''; speichern(); zeichnen(); scrollTo(0, 0); },
   ziffer: v => {
     tippHinweis = '';
     if (v === 'weg') tippen = tippen.slice(0, -1);
@@ -583,21 +810,21 @@ const AKTION = {
   tischAuf: () => { if (tippen) { const t = tippen; tippen = ''; tippHinweis = ''; reiter = 0; geh('t/' + t); } },
 
   reiter: v => { reiter = Number(v); zeichnen(); scrollTo(0, 0); },
-  plus: v => { const a = ARTIKEL.get(v); aendern(() => dazu(tischJetzt(), { artikel: a.id, name: a.name, preis: a.preis })); neuZeichnen(); },
-  minus: v => { aendern(() => einsWeniger(tischJetzt(), v)); neuZeichnen(); },
+  plus: v => { const a = ARTIKEL.get(v); if (ausverkauft(v)) return; aendern(dazu(tischJetzt(), { a: a.id, n: a.name, p: a.preis })); neuZeichnen(); },
+  minus: v => { aendern(einsWeniger(tischJetzt(), v)); neuZeichnen(); },
   auswahl: v => fensterAuswahl(tischJetzt(), v),
-  zeilePlus: v => aendern(() => { const z = zeilen(tischJetzt()).find(z => z.id === Number(v)); if (z) z.menge++; }),
+  zeilePlus: v => { const z = zeileMit(v); if (z) aendern(dazu(tischJetzt(), z)); },
   zeileMinus: v => {
-    const t = tischJetzt(), z = zeilen(t).find(z => z.id === Number(v));
-    if (z) aendern(() => weg(t, z.id), z.menge === 1 || z.abgegeben ? `1 ${z.name} gelöscht` : '');
+    const z = zeileMit(v);
+    if (z) aendern(loeschen(z.ids.slice(-1)), z.menge === 1 || z.ab || !meins(z) ? `1 ${z.n} gelöscht` : '');
   },
   leeren: () => {
-    const t = tischJetzt();
-    frage(`Tisch ${t} leeren?`, `Offen sind ${euro(summe(zeilen(t)))}. Das wird gelöscht und nicht als verkauft gezählt.`, 'Leeren',
-      () => { aendern(() => { delete S.tische[t]; }, `Tisch ${t} geleert`); });
+    const t = tischJetzt(), z = vonTisch(t), andere = z.filter(u => !meins(u));
+    frage(`Tisch ${t} leeren?`, `Offen sind ${euro(summe(z))}${andere.length ? `, auch von ${namen(andere)}` : ''}. Das wird gelöscht und nicht als verkauft gezählt.`, 'Leeren',
+      () => aendern(loeschen(vonTisch(t).map(u => u.id)), `Tisch ${t} geleert`));
   },
 
-  notiz: v => fensterNotiz(tischJetzt(), Number(v)),
+  notiz: v => fensterNotiz(tischJetzt(), v),
   schnellnotiz: v => {
     const teile = $('#notiztext').value.split(',').map(s => s.trim()).filter(Boolean);
     N.text = (teile.includes(v) ? teile.filter(s => s !== v) : [...teile, v]).join(', ');
@@ -606,104 +833,112 @@ const AKTION = {
   allergie: () => { N.text = $('#notiztext').value; N.allergie = !N.allergie; neuZeichnen(); },
   notizMenge: v => { N.text = $('#notiztext').value; N.menge = Math.max(1, Math.min(N.max, N.menge + Number(v))); neuZeichnen(); },
   notizFertig: () => {
-    const text = $('#notiztext').value.trim(), n = N;
-    aendern(() => {
-      const z = zeilen(n.t).find(z => z.id === n.id);
-      if (!z) return;
-      const neu = { ...z, notiz: text, allergie: n.allergie };
-      if (neu.notiz === z.notiz && neu.allergie === z.allergie) return;
-      weg(n.t, z.id, n.menge);
-      dazu(n.t, neu, n.menge);
-    });
-    zu();
+    const text = $('#notiztext').value.trim(), patch = {};
+    for (const id of N.ids.filter(id => O.some(u => u.id === id)).slice(0, N.menge)) { patch[pf(`p/${id}/no`)] = text || null; patch[pf(`p/${id}/al`)] = N.allergie || null; }
+    zu(); aendern(patch);
   },
 
   sonstiges: () => fensterSonstiges(),
   sonstigesFertig: () => {
     const name = $('#sname').value.trim() || 'Sonstiges', preis = cent($('#spreis').value);
     if (!preis) { $('#sfehler').textContent = 'Betrag bitte wie 3,50 eingeben.'; return; }
-    aendern(() => dazu(tischJetzt(), { artikel: 'sonstiges', name, preis }));
-    zu();
+    zu(); aendern(dazu(tischJetzt(), { a: 'sonstiges', n: name, p: preis }));
   },
 
-  abgegeben: () => aendern(() => {
-    for (const t of offeneTische()) {
-      const alt = S.tische[t];
-      S.tische[t] = alt.filter(z => z.abgegeben);
-      for (const z of alt) if (!z.abgegeben) dazu(t, { ...z, abgegeben: true }, z.menge);
-    }
-  }, 'Abgegeben'),
+  wessen: v => { wessen = v; zeichnen(); scrollTo(0, 0); },
+  bestellt: () => {
+    const u = O.filter(x => !x.ab && passtWessen(x)), andere = u.filter(x => !meins(x));
+    const los = () => aendern(Object.fromEntries(u.filter(x => O.some(y => y.id === x.id)).map(x => [pf(`p/${x.id}/ab`), true])), `${u.length} Stück bestellt`);
+    if (andere.length) frage('Auch für die anderen bestellt?', `Von den ${u.length} Stück hat ${namen(andere)} ${andere.length} aufgenommen. Sie gelten dann bei allen als bestellt.`, 'Alles bestellt', los); else los();
+  },
 
   waehlen: v => {
-    const z = zeilen(tischJetzt()).find(z => z.id === Number(v));
+    const z = zahlGruppen(O).find(z => z.key === v);
     if (!z) return;
-    const n = Math.min(gewaehlt[z.id] || 0, z.menge);
-    gewaehlt[z.id] = z.menge === 1 ? (n ? 0 : 1) : Math.min(n + 1, z.menge);
+    const frei = z.ids.find(id => !gewaehlt.has(id));
+    if (frei) gewaehlt.add(frei); else if (z.menge === 1) gewaehlt.delete(z.ids[0]);
     zeichnen();
   },
-  abwaehlen: v => { gewaehlt[v] = Math.max(0, (gewaehlt[v] || 0) - 1); zeichnen(); },
-  alles: () => {
-    const z = zeilen(tischJetzt()), a = z.filter(x => x.abgegeben);
-    gewaehlt = Object.fromEntries((a.length ? a : z).map(x => [x.id, x.menge]));
+  abwaehlen: v => { const z = zahlGruppen(O).find(z => z.key === v), id = z && z.ids.filter(id => gewaehlt.has(id)).pop(); if (id) gewaehlt.delete(id); zeichnen(); },
+  alles: v => {
+    const z = vonTisch(Number(v)), a = z.filter(x => x.ab), ziel = a.length ? a : z;
+    const an = !ziel.every(u => gewaehlt.has(u.id));
+    for (const u of ziel) if (an) gewaehlt.add(u.id); else gewaehlt.delete(u.id);
     zeichnen();
   },
-  zahlen: () => fensterZahlen(tischJetzt()),
+  zurReihe: v => { behalten = true; geh(`r/${v}/k`); },
+  zahlen: () => fensterZahlen(),
   gibt: v => { $('#gibt').value = eingabe(Number(v)); rechnen(); },
   macht: v => { $('#macht').value = eingabe(Number(v)); rechnen(); },
   stimmtSo: () => { const g = cent($('#gibt').value); if (g !== null && g >= Z.summe) { $('#macht').value = eingabe(g); rechnen(); } else $('#gibt').focus(); },
   bezahlt: () => {
     if (!Z || !Z.ok) return;
-    const z = Z; Z = null; gewaehlt = {};
-    zu();
-    aendern(() => {
-      for (const p of z.posten) weg(z.t, p.id, p.menge);
-      S.zahlungen.push({ id: S.nr++, zeit: Date.now(), tisch: z.t, summe: z.summe, trinkgeld: z.trinkgeld,
-        posten: z.posten.map(({ artikel, name, preis, menge, notiz, allergie }) => ({ artikel, name, preis, menge, notiz, allergie })) });
-    }, `Tisch ${z.t}: ${euro(z.summe)} bezahlt`);
-    if (!zeilen(z.t).length) geh('tische');
+    const z = Z; Z = null;
+    const da = new Set(O.map(u => u.id));
+    const fehlt = z.posten.filter(u => !da.has(u.id));
+    if (fehlt.length) {
+      const wer = zahlungen().find(x => x.posten.some(u => u.id === fehlt[0].id));
+      return melden('Hat sich gerade geändert', `${kurzliste(fehlt)} ${wer ? `hat ${esc(wer.v)} inzwischen kassiert` : 'wurde inzwischen gelöscht'}. Bitte die Auswahl nochmal prüfen.`), zeichnen();
+    }
+    gewaehlt.clear(); zu();
+    const id = neueId(), tische = tischeAus(z.posten);
+    if (z.trinkgeld) S.trink[id] = z.trinkgeld;
+    const patch = { [pf('z/' + id)]: { g: S.geraet, v: S.name, zeit: Date.now(), summe: z.summe, posten: z.posten }, ...loeschen(z.posten.map(u => u.id)) };
+    aendern(mitZahlen(patch), `${tischText(tische)}: ${euro(z.summe)} bezahlt`);
+    const [seite, nr] = weg_(), hier = seite === 'r' ? REIHE[nr - 1] : [Number(nr)];
+    if (!O.some(u => hier.includes(u.t))) geh('tische');
   },
   storno: v => {
-    const z = S.zahlungen.find(z => z.id === Number(v));
+    const z = eigeneZahlungen().find(z => z.id === v);
     if (!z) return;
-    frage('Zahlung zurücknehmen?', `${euro(z.summe)} von Tisch ${z.tisch}. Die Sachen stehen dann wieder offen am Tisch.`, 'Zurücknehmen', () => aendern(() => {
-      S.zahlungen = S.zahlungen.filter(x => x.id !== z.id);
-      for (const p of z.posten) dazu(z.tisch, { ...p, abgegeben: true }, p.menge);
-    }, 'Zahlung zurückgenommen'));
+    frage('Zahlung zurücknehmen?', `${euro(z.summe)} von ${tischText(tischeAus(z.posten))}. Die Sachen stehen dann wieder offen am Tisch.`, 'Zurücknehmen', () =>
+      aendern(mitZahlen({ [pf('z/' + z.id)]: null, ...Object.fromEntries(z.posten.map(({ id, ...u }) => [pf('p/' + id), { ...u, ab: true }])) }), 'Zahlung zurückgenommen'));
   },
 
   zeitraum: v => { zeitraum = v; zeichnen(); },
-  code: v => fensterCode(Number(v)),
+  team: () => fensterTeam(),
+  teamFertig: async () => { const fehler = await teamBeitreten($('#code').value, () => { zu(); zeichnen(); }); const e = $('#cfehler'); if (fehler && e) e.textContent = fehler; },
+  codeAendern: () => {
+    if (S.warte.length) return melden('Noch nicht alles verschickt', 'Es warten noch Änderungen auf Internet. Bitte erst wieder ins Netz gehen.');
+    frage('Anderen Code eingeben?', 'Dieses Handy zeigt dann die Bestellungen des anderen Teams. Beim alten Team bleibt alles, wie es ist.', 'Weiter',
+      () => { S.team = ''; S.basis = {}; neuBerechnen(); speichern(); verbinden(); zeichnen(); fensterTeam(); });
+  },
   teilen: () => teilen(),
   tag: v => { tagWahl = v; zeichnen(); },
   rang: v => fensterRang(v),
   person: v => fensterPerson(v),
   personWeg: v => {
-    const p = personen(alleAbende()).find(p => p.id === v);
-    if (p) frage(`${esc(p.name)} entfernen?`, 'Nur aus dieser Übersicht. Auf dem anderen Handy bleibt alles da, der Code kann nochmal gescannt werden.', 'Entfernen',
-      () => aendern(() => { for (const k of Object.keys(S.fremd)) if (personId(S.fremd[k]) === v) delete S.fremd[k]; }, `${p.name} entfernt`));
+    const p = personen(gefiltert()).find(p => p.id === v);
+    if (p) frage(`${esc(p.name)} entfernen?`, `Die Verkaufszahlen verschwinden aus der Übersicht${S.team ? ', bei allen' : ''} (${tagWahl === 'alle' ? 'alle Abende' : tagName(tagWahl)}).`, 'Entfernen',
+      () => aendern(Object.fromEntries(p.abende.map(e => [`s/${e.tag}/${e.geraet}`, null])), `${p.name} entfernt`));
   },
-  uebersichtLeeren: () => frage('Übersicht leeren?', 'Die Zahlen der anderen Bedienungen verschwinden von diesem Handy. Deine eigenen Abende bleiben.', 'Leeren',
-    () => aendern(() => { S.fremd = {}; }, 'Übersicht geleert')),
-  einfuegen: () => fenster(() => `<h1>Link einfügen</h1><label class="feld" for="link">Den Link, den dir die Bedienung geschickt hat</label><input id="link" autocomplete="off">
-    <p class="hinweis" id="lfehler"></p><div class="knoepfe"><button data-a="zu">Abbrechen</button><button class="haupt" data-a="einfuegenFertig">Dazu</button></div>`),
-  einfuegenFertig: () => { const t = $('#link').value; if (!codeLesen(t)) { $('#lfehler').textContent = 'Das ist kein Link aus der App.'; return; } zu(); uebernehmen(t); },
   ausverkauft: () => fensterAus(),
-  aus: v => { aendern(() => { if (S.aus[v]) delete S.aus[v]; else S.aus[v] = true; }); neuZeichnen(); },
+  aus: v => { aendern({ [pf('aus/' + v)]: ausverkauft(v) ? null : true }); neuZeichnen(); },
   abendEnde: () => {
-    const offen = offeneTische();
-    if (offen.length) return melden('Noch offene Tische', `Tisch ${offen.join(', ')} erst kassieren oder leeren.`);
-    const start = S.abend.start, verkauft = S.zahlungen.length;
-    frage('Abend beenden?', `Umsatz ${euro(auswerten(S.zahlungen).umsatz)}. Rechne am besten vorher mit dem Kassierer ab. Der Abend bleibt unter „Alle Abende“ gespeichert.`, 'Beenden', () => {
-      aendern(() => {
-        if (S.zahlungen.length) S.archiv.push({ start, name: S.name, stand: Date.now(), zahlungen: S.zahlungen });
-        S.zahlungen = []; S.aus = {}; S.abend = null;
-      });
-      zeitraum = 'heute'; scrollTo(0, 0);
-      if (verkauft) fensterCode(start);
+    const offen = tischeAus(S.team ? O.filter(meins) : O);
+    if (offen.length && !S.team) return melden('Noch offene Tische', `${tischText(offen)} erst kassieren oder leeren.`);
+    const eigene = eigeneZahlungen();
+    frage('Abend beenden?', `${offen.length ? `<b class="notiz">Von dir ist noch offen: ${tischText(offen)}. Die anderen sehen das weiter.</b>` : ''}Umsatz ${euro(auswerten(eigene).umsatz)}. Rechne am besten vorher mit dem Kassierer ab. Der Abend bleibt unter „Alle Abende“ gespeichert.`, 'Beenden', () => {
+      if (eigene.length) S.archiv.push({ tag: S.abend.tag, name: S.name, zahlungen: Object.fromEntries(eigene.map(({ id, ...z }) => [id, z])) });
+      S.abend = null; delete S.basis.t;
+      zeitraum = 'heute'; wessen = 'ich';
+      neuBerechnen(); speichern(); verbinden(); toastWeg();
+      geh('alle'); zeichnen(); scrollTo(0, 0);
     });
   },
-  allesLoeschen: () => frage('Wirklich alles löschen?', 'Alle Abende, Zahlungen, offenen Tische und die Übersicht auf diesem Handy sind dann weg. Das lässt sich nicht rückgängig machen.', 'Alles löschen',
-    () => { aendern(() => { S = leer(); }); geh('tische'); }),
+  testLoeschen: () => {
+    fenster(() => `<h1>Diesen Abend bei allen löschen?</h1><p>Alle Bestellungen, Zahlungen und Verkaufszahlen von heute verschwinden auf allen Handys, auch die der anderen. Nur zum Aufräumen nach dem Testen.</p>
+      <label class="feld" for="sicher">Zum Bestätigen LÖSCHEN eintippen</label><input id="sicher" autocomplete="off" autocapitalize="characters"><p class="hinweis" id="lhinweis"></p>
+      <div class="knoepfe"><button class="haupt" data-a="zu">Abbrechen</button><button class="gefahr" data-a="testWeg">Bei allen löschen</button></div>`);
+  },
+  testWeg: () => {
+    if ($('#sicher').value.trim().toUpperCase() !== 'LÖSCHEN') { $('#lhinweis').textContent = 'Bitte LÖSCHEN eintippen.'; return; }
+    zu(); aendern({ ['t/' + S.abend.tag]: null, ['s/' + S.abend.tag]: null }); geh('tische');
+  },
+  allesLoeschen: () => frage(S.team ? 'Dieses Handy zurücksetzen?' : 'Wirklich alles löschen?', S.team
+    ? `Name, Team-Code und deine Abende sind auf diesem Handy dann weg. Bei den anderen bleibt alles stehen.${S.warte.length ? ' Achtung: Es warten noch Änderungen auf Internet, die gehen verloren.' : ''}`
+    : 'Alle Abende, Zahlungen und offenen Tische auf diesem Handy sind dann weg. Das lässt sich nicht rückgängig machen.', S.team ? 'Zurücksetzen' : 'Alles löschen',
+    () => { S = leer(); neuBerechnen(); speichern(); verbinden(); toastWeg(); geh('tische'); zeichnen(); }),
 };
 
 document.addEventListener('click', e => {
@@ -716,16 +951,28 @@ document.addEventListener('keydown', e => {
   const b = (dlg.open ? dlg : $('#app')).querySelector('.haupt');
   if (b && !b.disabled) { e.preventDefault(); b.click(); }
 });
-let letzterTisch = weg_()[1];
+let letzteSeite = weg_(), behalten = false;
 window.addEventListener('hashchange', () => {
-  zu(); gewaehlt = {};
-  if (weg_()[0] === 'dazu') return linkAnnehmen();
+  zu();
+  if (behalten) behalten = false; else gewaehlt.clear();
+  if (weg_()[0] === 'team') return linkAnnehmen();
+  const [seite, nr] = weg_();
   // Jeder andere Tisch startet wieder bei den Getränken
-  const t = weg_()[1];
-  if (t && t !== letzterTisch) { reiter = 0; letzterTisch = t; }
+  if (seite === 't' && !(letzteSeite[0] === 't' && letzteSeite[1] === nr)) { reiter = 0; vonReihe = letzteSeite[0] === 'r'; }
+  letzteSeite = weg_();
   zeichnen(); scrollTo(0, 0);
 });
-window.addEventListener('storage', e => { if (e.key === SCHLUESSEL) { S = laden(); toastWeg(); zeichnen(); } });
+window.addEventListener('storage', e => { if (e.key === SCHLUESSEL) { S = laden(); neuBerechnen(); toastWeg(); zeichnen(); verbinden(); } });
+async function linkAnnehmen() {
+  const text = location.hash;
+  try { history.replaceState(null, '', '#tische'); } catch (_) { location.hash = 'tische'; }
+  letzteSeite = weg_(); zeichnen();
+  if (!SERVER) return;
+  const code = codeAus(text);
+  if (S.team && code && code !== S.team) return melden('Anderer Team-Code', 'Dieses Handy ist schon mit einem anderen Team verbunden. Ändern geht unter „Mein Abend“, „Team-Code zeigen“.');
+  const fehler = await teamBeitreten(text, () => { zeichnen(); melden('Mit dem Team verbunden', S.abend ? 'Du siehst jetzt alle Bestellungen.' : 'Jetzt nur noch deinen Namen eintragen und den Abend starten.'); });
+  if (fehler) melden('Team-Link stimmt nicht', fehler);
+}
 
 /* ---------- Bildschirm anlassen, offline ---------- */
 let wach = null;
@@ -733,9 +980,26 @@ async function wachBleiben() {
   if (!('wakeLock' in navigator) || !S.abend || document.visibilityState !== 'visible' || (wach && !wach.released)) return;
   try { wach = await navigator.wakeLock.request('screen'); } catch (_) {}
 }
-document.addEventListener('visibilitychange', wachBleiben);
+document.addEventListener('visibilitychange', () => {
+  wachBleiben();
+  if (document.visibilityState !== 'visible') return;
+  sendePause = 0; senden(); lebtNoch();
+  if (dienst) dienst.update().catch(() => {});
+});
 document.addEventListener('click', wachBleiben);
-if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+let dienst = null;
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  const schonDa = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').then(r => { dienst = r; }).catch(() => {});
+  // Neue Fassung geladen: gleich übernehmen, aber nicht mitten in einem offenen Fenster oder einer Eingabe
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!schonDa) return;
+    const los = () => { if (dlg.open || druck || gewaehlt.size || !S.abend && document.activeElement.tagName === 'INPUT') setTimeout(los, 1000); else location.reload(); };
+    los();
+  });
+}
 
-if (weg_()[0] === 'dazu') linkAnnehmen(); else zeichnen();
+neuBerechnen();
+if (weg_()[0] === 'team') linkAnnehmen(); else zeichnen();
+verbinden(); senden();
 wachBleiben();

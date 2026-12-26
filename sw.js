@@ -1,10 +1,10 @@
-// Macht die App offline nutzbar. Zeigt sofort die gespeicherte Fassung und holt
-// Änderungen (z. B. neue Preise) im Hintergrund, sie gelten ab dem nächsten Öffnen.
-const LAGER = 'kbv-bedienung-2';
-const DATEIEN = ['./', 'index.html', 'app.css', 'karte.js', 'qr.js', 'app.js', 'manifest.webmanifest', 'logo.png', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+// Macht die App offline nutzbar. Die Fassung wird beim Hochladen automatisch gesetzt.
+// Eine neue Fassung wird komplett geladen und dann auf einmal übernommen, nie halb alt und halb neu.
+const LAGER = 'kbv-bedienung-07055a2297';
+const DATEIEN = ['./', 'index.html', 'app.css', 'karte.js', 'server.js', 'qr.js', 'app.js', 'manifest.webmanifest', 'logo.png', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(LAGER).then(c => c.addAll(DATEIEN)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(LAGER).then(c => c.addAll(DATEIEN.map(d => new Request(d, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys()
@@ -13,11 +13,5 @@ self.addEventListener('activate', e => {
 });
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
-  e.respondWith((async () => {
-    const lager = await caches.open(LAGER);
-    const da = await lager.match(e.request, { ignoreSearch: true });
-    const frisch = fetch(e.request, { cache: 'no-cache' }).then(r => { if (r.ok) lager.put(e.request, r.clone()); return r; });
-    if (da) { e.waitUntil(frisch.catch(() => {})); return da; }
-    return frisch;
-  })());
+  e.respondWith(caches.open(LAGER).then(l => l.match(e.request, { ignoreSearch: true })).then(da => da || fetch(e.request)));
 });

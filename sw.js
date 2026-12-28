@@ -1,6 +1,6 @@
 // Macht die App offline nutzbar. Die Fassung wird beim Hochladen automatisch gesetzt.
 // Eine neue Fassung wird komplett geladen und dann auf einmal übernommen, nie halb alt und halb neu.
-const LAGER = 'kbv-bedienung-9c4664f1ab';
+const LAGER = 'kbv-bedienung-c8e532e578';
 const DATEIEN = ['./', 'index.html', 'app.css', 'karte.js', 'server.js', 'qr.js', 'app.js', 'manifest.webmanifest', 'logo.png', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

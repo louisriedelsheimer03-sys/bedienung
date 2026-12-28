@@ -31,6 +31,7 @@ const reiheVon = t => REIHE.findIndex(r => r.includes(Number(t))) + 1;
      t/<Tag>/z/<id>  Zahlung {g, v, zeit, summe, tg Trinkgeld, posten: [Stücke]}, tg fehlt bei Zahlungen vor dem 28.12.2026
      t/<Tag>/aus/<Artikel>  ausverkauft
      s/<Tag>/<Handy>  Verkaufszahlen einer Bedienung {name, umsatz, stand, mengen}
+     weg/<id>  Kopie von Gelöschtem {t: {Tag: ...}, s: {Tag: ...}}, wegliste/<id>  wer, wann, wie viel. Wird nie gelöscht.
    S.warte: eigene Änderungen, die noch nicht beim Server angekommen sind
    D: das, was die App anzeigt (basis mit warte obendrauf) */
 const SCHLUESSEL = 'kbv-bedienung-v1';
@@ -125,6 +126,34 @@ function zahlenAus(zahlungen, name) {
 }
 
 let S = laden();
+
+/* Jede eigene Zahlung liegt zusätzlich hier, unabhängig vom Server. Verschwindet sie dort, meldet sich die App.
+   Eigener Speicherplatz, weil sich hier nur beim Kassieren etwas ändert. {id: {tag, z, egal}} */
+const SICHER_SCHLUESSEL = 'kbv-bedienung-sicher';
+let SICHER = {};
+function sicherLaden() {
+  try { SICHER = JSON.parse(localStorage.getItem(SICHER_SCHLUESSEL)); } catch (_) { SICHER = null; }
+  if (SICHER) return;
+  // Erstes Mal: übernehmen, was auf dem Handy noch da ist
+  SICHER = {};
+  const da = { t: kopie(S.basis.t || {}) };
+  for (const w of S.warte) for (const [k, v] of Object.entries(w.patch)) if (k.startsWith('t/')) setze(da, k, v);
+  const nimm = (tag, id, z) => { if (z && z.posten && z.g === S.geraet) SICHER[id] = { tag, z: { ...z, tg: z.tg ?? (S.trink[id] || 0) } }; };
+  for (const a of S.archiv) for (const [id, z] of Object.entries(a.zahlungen || {})) nimm(a.tag, id, z);
+  for (const [tag, d] of Object.entries(da.t || {})) for (const [id, z] of Object.entries(d.z || {})) nimm(tag, id, z);
+  sicherSpeichern();
+}
+function sicherSpeichern() { try { localStorage.setItem(SICHER_SCHLUESSEL, JSON.stringify(SICHER)); } catch (_) { speicherFehler = true; } }
+function sicherMerken(patch) {
+  let neu = false;
+  for (const [k, v] of Object.entries(patch)) {
+    const m = /^t\/([^/]+)\/z\/([^/]+)$/.exec(k);
+    if (!m) continue;
+    if (v && v.g === S.geraet) { SICHER[m[2]] = { tag: m[1], z: kopie(v) }; neu = true; } else if (!v && SICHER[m[2]]) { delete SICHER[m[2]]; neu = true; }
+  }
+  if (neu) sicherSpeichern();
+}
+sicherLaden();
 speichern(); // damit die Kennung gleich beim ersten Öffnen feststeht
 
 let D = {}, O = [];   // O: alle offenen Stücke des Abends
@@ -152,6 +181,7 @@ function aendern(patch, meldung) {
   if (meldung) toast(meldung); else toastWeg();
 }
 function anwenden(patch) {
+  sicherMerken(patch);
   if (S.team && SERVER) S.warte.push({ nr: S.nr++, patch: kopie(patch) });
   else for (const [k, v] of Object.entries(patch)) setze(S.basis, k, v);
   neuBerechnen(); speichern(); senden();
@@ -188,7 +218,7 @@ async function senden() {
     sendePause = 0;
     if (S.warte[0] && S.warte[0].nr === w.nr) {
       S.warte.shift();
-      for (const [k, v] of Object.entries(w.patch)) setze(S.basis, k, v);
+      for (const [k, v] of Object.entries(w.patch)) if (!k.startsWith('weg')) setze(S.basis, k, v);
       speichern();
     }
     if (S.warte.length) senden(); else netzZeigen();
@@ -197,6 +227,16 @@ async function senden() {
     sendeUhr = setTimeout(senden, sendePause);
     netzZeigen();
   }
+}
+
+async function vomServer(pfad) {
+  const r = await fetch(`${wurzel()}/${pfad}.json`, { signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined });
+  if (!r.ok) throw new Error('Server ' + r.status);
+  return r.json();
+}
+async function zumServer(patch) {
+  const r = await fetch(`${wurzel()}.json?print=silent`, { method: 'PATCH', body: JSON.stringify(patch), signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined });
+  if (!r.ok) throw new Error('Server ' + r.status);
 }
 
 let stroeme = [], verbundenMit = '', letztesZeichen = 0, neuUhr = 0;
@@ -365,9 +405,23 @@ function zeichnen() {
   const merk = a && a.dataset && a.dataset.a ? `[data-a="${a.dataset.a}"]` + (a.dataset.v ? `[data-v="${CSS.escape(a.dataset.v)}"]` : '') : null;
   $('#app').innerHTML = (speicherFehler
     ? '<div class="zeile kasten-rot" style="margin:12px">Speichern klappt gerade nicht. Bitte auf dem Block weiterschreiben.</div>' : '') + html;
+  if (!S.abend || ['tische', 'abend', ''].includes(seite)) { const m = $('#app main'); if (m) m.insertAdjacentHTML('afterbegin', fehltText()); }
   if (merk) { const e = $('#app').querySelector(merk); if (e) e.focus({ preventScroll: true }); }
   toastPlatz();
 }
+
+// Eigene Zahlungen, die auf dem Server fehlen, je Tag. Nur wenn sicher ist, was der Server hat.
+function fehlend() {
+  if (!S.team || !SERVER || S.warte.length || !verbunden()) return [];
+  const m = new Map();
+  for (const [id, e] of Object.entries(SICHER)) {
+    if (e.egal || (S.abend && e.tag === S.abend.tag ? hole(D, `t/${e.tag}/z/${id}`) : hole(D, `s/${e.tag}/${S.geraet}`))) continue;
+    m.set(e.tag, (m.get(e.tag) || 0) + e.z.summe);
+  }
+  return [...m].sort();
+}
+const fehltText = () => fehlend().map(([tag, betrag]) => `<div class="zeile kasten-rot fehltkasten"><span class="name"><b>Zahlungen vom ${tagName(tag)} fehlen beim Team: ${euro(betrag)}</b><br>Vielleicht hat jemand den Abend gelöscht. Auf diesem Handy sind sie noch da.</span>
+  <div class="knoepfe"><button data-a="fehltEgal" data-v="${tag}">Nicht nötig</button><button class="haupt" data-a="fehltHoch" data-v="${tag}">Wieder hochladen</button></div></div>`).join('');
 
 function nav(aktiv) {
   const neu = O.filter(u => meins(u) && !u.ab).length;
@@ -659,6 +713,7 @@ function seiteAlle() {
       <span class="leise zahl">${r.menge} insgesamt</span></span>
       <span class="rechtsb">${KRONE}${beste(r).map(l => esc(l.name)).join(', ')} <b class="zahl">${r.leute[0].menge}</b></span></button>`).join('')}</div>`
     : '<p>Noch keine Zahlen da.</p>'}
+    ${SERVER && S.team ? '<button class="breit" style="margin-top:20px" data-a="wegListe">Gelöschtes zurückholen</button>' : ''}
     ${SERVER && !S.team ? '<p class="leise" style="margin-top:16px">Ohne Team-Code siehst du hier nur dich selbst.</p>' : ''}
   </main>`;
 }
@@ -743,6 +798,40 @@ function fensterPerson(id) {
     <h2>Abende</h2><div class="liste">${p.abende.slice().sort((a, b) => (a.tag < b.tag ? -1 : 1)).map(e => `<div class="zeile"><span class="name">${tagName(e.tag)}<br>
       <span class="leise">letzte Zahlung ${uhr(e.stand)} Uhr</span></span><span class="zahl">${euro(e.umsatz)}</span></div>`).join('')}</div>
     <div class="knoepfe"><button class="gefahr" data-a="personWeg" data-v="${esc(p.id)}">Entfernen</button><button class="haupt" data-a="zu">Fertig</button></div>`);
+}
+
+/* ---------- Gelöschtes zurückholen ---------- */
+const werBinIch = () => S.name || 'einem Handy ohne Namen';
+const wegEintrag = (was, stueck, umsatz) => ({ was, wer: werBinIch(), g: S.geraet, zeit: Date.now(), stueck, umsatz });
+const zeitpunkt = ms => `${new Date(ms).toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' })}, ${uhr(ms)} Uhr`;
+async function fensterWeg() {
+  fenster(() => '<h1>Gelöschtes</h1><p class="leise">Wird geladen …</p>');
+  let liste;
+  try { liste = Object.entries((await vomServer('wegliste')) || {}).map(([id, e]) => ({ id, ...e })).sort((a, b) => b.zeit - a.zeit); }
+  catch (_) { return melden('Gelöschtes', 'Dafür braucht es kurz Internet.'); }
+  fenster(() => `<h1>Gelöschtes</h1>${liste.length ? `<div class="liste">${liste.map(e => `<div class="zeile"><span class="name"><b>${esc(e.was)}</b><br>${e.stueck} Stück, <span class="zahl">${euro(e.umsatz)}</span><br>
+      <span class="leise">Gelöscht von ${esc(e.wer)}, ${zeitpunkt(e.zeit)}${e.zurueck ? `<br>Zurückgeholt von ${esc(e.zurueck.wer)}, ${zeitpunkt(e.zurueck.zeit)}` : ''}</span></span>
+      ${e.zurueck ? '' : `<button data-a="zurueckholen" data-v="${esc(e.id)}">Zurückholen</button>`}</div>`).join('')}</div>` : '<p style="margin-bottom:12px">Bisher wurde nichts gelöscht.</p>'}
+    <button class="haupt breit" data-a="zu">Fertig</button>`);
+}
+// Was seit dem Löschen dazukam, bleibt stehen. Die Verkaufszahlen werden aus allen Zahlungen neu gerechnet.
+async function zurueckholen(id) {
+  const k = await vomServer('weg/' + id), patch = {};
+  if (!k) throw new Error('Kopie fehlt');
+  const tage = [...new Set([...Object.keys(k.t || {}), ...Object.keys(k.s || {})])];
+  for (const tag of tage) {
+    const alt = (k.t || {})[tag] || {}, altS = (k.s || {})[tag] || {};
+    const [z, s] = await Promise.all([vomServer(`t/${tag}/z`), vomServer(`s/${tag}`)]);
+    for (const art of ['p', 'z', 'aus']) for (const [i, x] of Object.entries(alt[art] || {})) if (art !== 'z' || !(z && z[i])) patch[`t/${tag}/${art}/${i}`] = x;
+    const alle = Object.values({ ...(alt.z || {}), ...(z || {}) });
+    for (const g of Object.keys(altS)) {
+      const eigen = alle.filter(x => x.g === g), jetzt = (s || {})[g];
+      patch[`s/${tag}/${g}`] = eigen.length ? { ...zahlenAus(eigen, (jetzt || altS[g]).name), stand: Math.max(...eigen.map(x => x.zeit)) } : jetzt || altS[g];
+    }
+  }
+  patch[`wegliste/${id}/zurueck`] = { wer: werBinIch(), zeit: Date.now() };
+  await zumServer(patch);
+  for (const tag of tage) delete geholt[tag];
 }
 
 function fensterTeam() {
@@ -867,6 +956,8 @@ let vonReihe = false; // Tisch aus der Reihe geöffnet, dann führt Zurück wied
 const zeileMit = v => gruppen(vonTisch(tischJetzt())).find(z => z.key === v);
 // Alles auswählen, oder abwählen, wenn schon alles ausgewählt ist
 const umschalten = (menge, ids) => { const an = !ids.every(id => menge.has(id)); for (const id of ids) if (an) menge.add(id); else menge.delete(id); };
+let loescht = false;
+const summeVon = zahlungen => zahlungen.reduce((n, z) => n + z.summe, 0);
 const AKTION = {
   geh: v => geh(v),
   zu: () => zu(),
@@ -1009,7 +1100,16 @@ const AKTION = {
   personWeg: v => {
     const p = personen(gefiltert()).find(p => p.id === v);
     if (p) frage(`${esc(p.name)} entfernen?`, `Die Verkaufszahlen verschwinden aus der Übersicht${S.team ? ', bei allen' : ''} (${tagWahl === 'alle' ? 'alle Abende' : tagName(tagWahl)}).`, 'Entfernen',
-      () => aendern(Object.fromEntries(p.abende.map(e => [`s/${e.tag}/${e.geraet}`, null])), `${p.name} entfernt`));
+      () => {
+        const patch = Object.fromEntries(p.abende.map(e => [`s/${e.tag}/${e.geraet}`, null]));
+        if (S.team) {
+          const id = neueId(), kopieS = {};
+          for (const e of p.abende) setze(kopieS, `${e.tag}/${e.geraet}`, hole(D, `s/${e.tag}/${e.geraet}`));
+          patch['weg/' + id] = { s: kopieS };
+          patch['wegliste/' + id] = wegEintrag(`${p.name}, ${tagWahl === 'alle' ? 'alle Abende' : tagName(tagWahl)}`, p.stueck, p.umsatz);
+        }
+        aendern(patch, `${p.name} entfernt`);
+      });
   },
   ausverkauft: () => fensterAus(),
   aus: v => { aendern({ [pf('aus/' + v)]: ausverkauft(v) ? null : true }); neuZeichnen(); },
@@ -1026,18 +1126,44 @@ const AKTION = {
     });
   },
   testLoeschen: () => {
-    fenster(() => `<h1>Diesen Abend bei allen löschen?</h1><p>Alle Bestellungen, Zahlungen und Verkaufszahlen von heute verschwinden auf allen Handys, auch die der anderen. Nur zum Aufräumen nach dem Testen.</p>
+    fenster(() => `<h1>Diesen Abend bei allen löschen?</h1><p>Alle Bestellungen, Zahlungen und Verkaufszahlen von heute verschwinden auf allen Handys, auch die der anderen. Nur zum Aufräumen nach dem Testen.</p><p class="leise" style="margin-top:8px">Dein Name wird dazu gespeichert. Zurückholen geht in der Übersicht aller Bedienungen.</p>
       <label class="feld" for="sicher">Zum Bestätigen LÖSCHEN eintippen</label><input id="sicher" autocomplete="off" autocapitalize="characters"><p class="hinweis" id="lhinweis"></p>
       <div class="knoepfe"><button class="haupt" data-a="zu">Abbrechen</button><button class="gefahr" data-a="testWeg">Bei allen löschen</button></div>`);
   },
-  testWeg: () => {
-    if ($('#sicher').value.trim().toUpperCase() !== 'LÖSCHEN') { $('#lhinweis').textContent = 'Bitte LÖSCHEN eintippen.'; return; }
-    zu(); aendern({ ['t/' + S.abend.tag]: null, ['s/' + S.abend.tag]: null }); geh('tische');
+  testWeg: async () => {
+    const hinweis = t => { const e = $('#lhinweis'); if (e) e.textContent = t; };
+    if ($('#sicher').value.trim().toUpperCase() !== 'LÖSCHEN') return hinweis('Bitte LÖSCHEN eintippen.');
+    if (S.warte.length || !verbunden()) return hinweis('Dafür braucht es Internet. Bitte gleich nochmal versuchen.');
+    if (loescht) return;
+    loescht = true; hinweis('Wird gesichert und gelöscht …');
+    const tag = S.abend.tag, id = neueId();
+    try {
+      // Erst die Kopie vom Server, dann Sichern und Löschen in einem Schritt: beides klappt oder keins
+      const [t, sz] = await Promise.all([vomServer('t/' + tag), vomServer('s/' + tag)]);
+      const z = Object.values((t && t.z) || {});
+      if (t || sz) await zumServer({ ['weg/' + id]: { t: { [tag]: t }, s: { [tag]: sz } }, ['wegliste/' + id]: wegEintrag('Abend ' + tagName(tag), z.reduce((n, x) => n + Object.keys(x.posten || {}).length, 0), z.reduce((n, x) => n + x.summe, 0)), ['t/' + tag]: null, ['s/' + tag]: null });
+      for (const e of Object.values(SICHER)) if (e.tag === tag) e.egal = true;
+      sicherSpeichern(); toastWeg(); geh('tische');
+      setTimeout(() => melden('Abend gelöscht', 'Zurückholen geht unter „Übersicht aller Bedienungen“, ganz unten.'), 150);
+    } catch (_) { hinweis('Das hat nicht geklappt. Bitte Internet prüfen und nochmal versuchen.'); }
+    loescht = false;
   },
+  wegListe: () => fensterWeg(),
+  zurueckholen: v => frage('Wieder herstellen?', 'Alles davon steht dann wieder bei allen. Was seitdem dazugekommen ist, bleibt.', 'Zurückholen', async () => {
+    fenster(() => '<h1>Wird zurückgeholt …</h1>');
+    try { await zurueckholen(v); zeichnen(); melden('Zurückgeholt', 'Alle sehen es wieder.'); }
+    catch (_) { melden('Hat nicht geklappt', 'Bitte Internet prüfen und nochmal versuchen. Die Kopie ist weiter da.'); }
+  }),
+  fehltHoch: v => {
+    const eigen = Object.entries(SICHER).filter(([, e]) => e.tag === v && !e.egal), z = eigen.map(([, e]) => e.z);
+    if (!z.length) return;
+    aendern({ ...Object.fromEntries(eigen.map(([id, e]) => [`t/${v}/z/${id}`, e.z])), [`s/${v}/${S.geraet}`]: { ...zahlenAus(z, z[z.length - 1].v), stand: Math.max(...z.map(x => x.zeit)) } }, `${euro(summeVon(z))} wieder hochgeladen`);
+  },
+  fehltEgal: v => frage('Wirklich nicht nötig?', `Deine Zahlungen vom ${tagName(v)} fehlen dann weiter in der Abrechnung. Das passt, wenn es nur ein Test war.`, 'War nur ein Test', () => { for (const e of Object.values(SICHER)) if (e.tag === v) e.egal = true; sicherSpeichern(); zeichnen(); }),
   allesLoeschen: () => frage(S.team ? 'Dieses Handy zurücksetzen?' : 'Wirklich alles löschen?', S.team
     ? `Name, Team-Code und deine Abende sind auf diesem Handy dann weg. Bei den anderen bleibt alles stehen.${S.warte.length ? ' Achtung: Es warten noch Änderungen auf Internet, die gehen verloren.' : ''}`
     : 'Alle Abende, Zahlungen und offenen Tische auf diesem Handy sind dann weg. Das lässt sich nicht rückgängig machen.', S.team ? 'Zurücksetzen' : 'Alles löschen',
-    () => { S = leer(); neuBerechnen(); speichern(); verbinden(); toastWeg(); geh('tische'); zeichnen(); }),
+    () => { S = leer(); SICHER = {}; sicherSpeichern(); neuBerechnen(); speichern(); verbinden(); toastWeg(); geh('tische'); zeichnen(); }),
 };
 
 document.addEventListener('click', e => {
@@ -1063,7 +1189,7 @@ window.addEventListener('hashchange', () => {
   if (seite === 'reihen') reihenHolen(reihenTagJetzt());
   zeichnen(); scrollTo(0, 0);
 });
-window.addEventListener('storage', e => { if (e.key === SCHLUESSEL) { S = laden(); neuBerechnen(); toastWeg(); zeichnen(); verbinden(); } });
+window.addEventListener('storage', e => { if (e.key === SCHLUESSEL) { S = laden(); sicherLaden(); neuBerechnen(); toastWeg(); zeichnen(); verbinden(); } });
 async function linkAnnehmen() {
   const text = location.hash;
   try { history.replaceState(null, '', '#tische'); } catch (_) { location.hash = 'tische'; }

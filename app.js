@@ -3,8 +3,9 @@
 /* ---------- Karte aufbereiten ---------- */
 const ARTIKEL = new Map();   // jede verkaufbare Sorte einzeln, in Kartenreihenfolge
 const PRODUKTE = new Map();
+const BEREICH = new Map();   // Produkt -> Getränke oder Essen
 for (const r of KARTE) for (const g of r.gruppen) for (const p of g.produkte) {
-  PRODUKTE.set(p.id, p);
+  PRODUKTE.set(p.id, p); BEREICH.set(p.id, r.reiter);
   if (p.auswahl) {
     for (const a of p.auswahl) {
       const id = p.id + '-' + a.id;
@@ -17,6 +18,7 @@ for (const r of KARTE) for (const g of r.gruppen) for (const p of g.produkte) {
 const REIHENFOLGE = [...ARTIKEL.keys()];
 const rang = id => { const i = REIHENFOLGE.indexOf(id); return i < 0 ? 999 : i; };
 const sorten = pid => [...ARTIKEL.values()].filter(a => a.produkt === pid);
+const bereichVon = artikel => BEREICH.get((ARTIKEL.get(artikel) || {}).produkt) || 'Sonstiges';
 const ANZAHL_TISCHE = REIHEN.reduce((a, b) => a + b, 0);
 // Reihen: Nummer -> Tische von vorne nach hinten
 const REIHE = []; { let t = 1; for (const n of REIHEN) { REIHE.push(Array.from({ length: n }, () => t++)); } }
@@ -26,7 +28,7 @@ const reiheVon = t => REIHE.findIndex(r => r.includes(Number(t))) + 1;
    Jedes einzelne Stück ist ein eigener Eintrag, so können zwei Bedienungen gleichzeitig am selben Tisch arbeiten.
    S.basis: letzter bekannter gemeinsamer Stand
      t/<Tag>/p/<id>  offenes Stück {t Tisch, a Artikel, n Name, p Preis, no Notiz, al Allergie, g Handy, v Bedienung, ab bestellt}
-     t/<Tag>/z/<id>  Zahlung {g, v, zeit, summe, posten: [Stücke]}
+     t/<Tag>/z/<id>  Zahlung {g, v, zeit, summe, tg Trinkgeld, posten: [Stücke]}, tg fehlt bei Zahlungen vor dem 28.12.2026
      t/<Tag>/aus/<Artikel>  ausverkauft
      s/<Tag>/<Handy>  Verkaufszahlen einer Bedienung {name, umsatz, stand, mengen}
    S.warte: eigene Änderungen, die noch nicht beim Server angekommen sind
@@ -341,6 +343,7 @@ let reiter = 0;
 let gewaehlt = new Set(); // Kassieren: ausgewählte Stücke
 let zeitraum = 'heute';
 let wessen = 'ich';     // Ausschank: ich, alle oder Reihennummer
+let abgehakt = new Set(); // Ausschank: ausgewählte Stücke, leer heißt alles
 
 const weg_ = () => location.hash.replace(/^#/, '').split('/');
 const geh = h => { location.hash = h; };
@@ -350,6 +353,7 @@ function zeichnen() {
   const t = Number(nr);
   let html;
   if (seite === 'alle') html = seiteAlle();
+  else if (seite === 'reihen') { const tag = reihenTagJetzt(); if (!geholtVon(tag)) reihenHolen(tag); html = seiteReihen(); }
   else if (!S.abend) html = seiteStart();
   else if (seite === 't' && t >= 1 && t <= ANZAHL_TISCHE) html = unter === 'k' ? seiteKassieren([t], 't/' + t) : seiteTisch(t);
   else if (seite === 'r' && t >= 1 && t <= REIHE.length) html = unter === 'k' ? seiteKassieren(REIHE[t - 1], 'r/' + t, t) : seiteReihe(t);
@@ -362,6 +366,7 @@ function zeichnen() {
   $('#app').innerHTML = (speicherFehler
     ? '<div class="zeile kasten-rot" style="margin:12px">Speichern klappt gerade nicht. Bitte auf dem Block weiterschreiben.</div>' : '') + html;
   if (merk) { const e = $('#app').querySelector(merk); if (e) e.focus({ preventScroll: true }); }
+  toastPlatz();
 }
 
 function nav(aktiv) {
@@ -384,6 +389,7 @@ function seiteStart() {
     <p class="hinweis" id="starthinweis"></p>
     <div class="knoepfe"><button class="haupt" data-a="abendStarten">Abend starten</button></div>
     <button class="breit" style="margin-top:10px" data-a="geh" data-v="alle">Übersicht aller Bedienungen</button>
+    <button class="breit" style="margin-top:8px" data-a="geh" data-v="reihen">Abrechnung nach Reihen</button>
     ${S.archiv.length ? '<p class="leise" style="margin-top:16px">Deine früheren Abende bleiben gespeichert.</p>' : ''}
   </main>`;
 }
@@ -415,7 +421,7 @@ function seiteTische() {
 }
 
 function seiteReihe(r) {
-  const tische = REIHE[r - 1], u = O.filter(x => tische.includes(x.t));
+  const tische = REIHE[r - 1], u = O.filter(x => tische.includes(x.t)), kassiert = nachReihe(zahlungenVon(S.abend.tag)).find(x => x.nr === r);
   const block = t => {
     const x = vonTisch(t), neu = x.filter(y => !y.ab), alt = x.filter(y => y.ab);
     return `<button class="wahl" data-a="geh" data-v="t/${t}"><b class="tischnr">${t}</b><span class="name">${!x.length ? '<span class="leise">nichts offen</span>' :
@@ -423,7 +429,8 @@ function seiteReihe(r) {
       (alt.length ? `<span class="art bestellt">Bestellt</span> ${kurzliste(alt)} <span class="wer">${namen(alt)}</span>` : '')}</span>${x.length ? `<span class="zahl">${euro(summe(x))}</span>` : ''}</button>`;
   };
   return `${kopf('Reihe ' + r, `<b class="zahl">${euro(summe(u))}</b>`, 'tische', `<p class="leise">Tisch ${tische[0]} bis ${tische[tische.length - 1]}. Antippen zum Bestellen.</p>`)}
-    <main><div class="liste">${tische.map(block).join('')}</div></main>
+    <main><div class="liste">${tische.map(block).join('')}</div>
+    ${kassiert ? `<button class="wahl" style="margin-top:14px" data-a="reiheZeigen" data-v="${S.abend.tag}/${r}"><span class="name">Heute schon kassiert<br><span class="leise">${kassiert.stueck} Stück</span></span><b class="zahl">${euro(kassiert.umsatz)} ›</b></button>` : ''}</main>
     <div class="fuss"><button data-a="geh" data-v="ausschank">Ausschank</button>
     <button class="haupt" data-a="geh" data-v="r/${r}/k" ${u.length ? '' : 'disabled'}>Kassieren</button></div>`;
 }
@@ -476,6 +483,9 @@ const notiz = z => z.no || z.al ? `<span class="notiz ${z.al ? 'allergie' : ''}"
 
 /* Alles Neue über alle Tische zusammengezählt, zum Vorlesen am Ausschank */
 const passtWessen = u => wessen === 'alle' || (wessen === 'ich' ? meins(u) : reiheVon(u.t) === Number(wessen));
+const ausschankGruppen = stuecke => gruppen(stuecke, ['al', 'a', 'n', 'no']);
+const blockVon = z => (z.al ? 'Allergie' : bereichVon(z.a));
+const ausschankNeu = () => O.filter(u => !u.ab && passtWessen(u));
 function seiteAusschank() {
   const neuAlle = O.filter(u => !u.ab);
   const reihen = [...new Set(neuAlle.map(u => reiheVon(u.t)))].sort((a, b) => a - b);
@@ -483,16 +493,26 @@ function seiteAusschank() {
   const chip = (v, text, n) => `<button data-a="wessen" data-v="${v}" aria-pressed="${wessen === String(v)}">${text}${n ? ` <span class="zahl">(${n})</span>` : ''}</button>`;
   const wahl = O.some(u => !meins(u)) || wessen !== 'ich' ? `<div class="chips" style="margin-bottom:12px">${chip('ich', 'Von mir', neuAlle.filter(meins).length)}${reihen.map(r => chip(r, 'Reihe ' + r, neuAlle.filter(u => reiheVon(u.t) === r).length)).join('')}${chip('alle', 'Alle', neuAlle.length)}</div>` : '';
   const neu = neuAlle.filter(passtWessen), unterwegs = O.filter(u => u.ab && passtWessen(u));
-  const alle = gruppen(neu, ['al', 'a', 'n', 'no']).sort((a, b) => !!b.al - !!a.al);
+  const wahl2 = neu.filter(u => abgehakt.has(u.id));
+  const zeile = z => {
+    const n = z.ids.filter(id => abgehakt.has(id)).length;
+    return `<div class="wahlzeile"><button class="wahl ${n ? 'an' : ''} ${z.al ? 'kasten-rot' : ''}" data-a="abhaken" data-v="${esc(z.key)}" aria-pressed="${n === z.menge}">
+      <span class="menge zahl">${z.menge}</span><span class="name">${esc(z.n)}${notiz(z)}${z.al ? `<span class="leise">${tischText([...z.tische])}</span>` : ''}</span>
+      ${n ? `<span class="haken zahl">${n < z.menge ? `${n} von ${z.menge}` : '✓'}</span>` : ''}</button>
+      ${n && z.menge > 1 ? `<button class="rund" data-a="abhakenMinus" data-v="${esc(z.key)}" aria-label="eins weniger">−</button>` : ''}</div>`;
+  };
+  // Allergien zuerst, dann Getränke und Essen getrennt, weil die Getränke früher fertig sind
+  const alle = ausschankGruppen(neu);
+  const bloecke = ['Allergie', ...KARTE.map(r => r.reiter), 'Sonstiges'].map(b => [b, alle.filter(z => blockVon(z) === b)]).filter(([, z]) => z.length);
   const proTisch = (liste, ziel) => tischeAus(liste).map(t => { const u = liste.filter(x => x.t === t); return `
     <button class="wahl" data-a="geh" data-v="t/${t}${ziel}"><b style="min-width:70px;white-space:nowrap">Tisch ${t}</b><span>${kurzliste(u)}${u.every(meins) ? '' : ` <span class="wer">${namen(u)}</span>`}</span></button>`; }).join('');
   return `${kopf('Ausschank', neu.length ? `<b class="zahl">${neu.length} Stück</b>` : '')}<main>${wahl}
-    ${alle.length ? `<h2 style="margin-top:0">Alles zusammen bestellen</h2><div class="liste vorlesen">${alle.map(z => `<div class="zeile ${z.al ? 'kasten-rot' : ''}"><span class="menge zahl">${z.menge}</span>
-        <span class="name">${esc(z.n)}${notiz(z)}${z.al ? `<span class="leise">${tischText([...z.tische])}</span>` : ''}</span></div>`).join('')}</div>
+    ${alle.length ? `<p class="leise">Antippen, was du einzeln abhaken willst, oder unten alles auf einmal.</p>
+      ${bloecke.map(([b, z]) => `<div class="tischkopf"><h2>${b}</h2>${bloecke.length > 1 ? `<button data-a="abhakenBlock" data-v="${b}">Alles hier</button>` : ''}</div><div class="liste vorlesen">${z.map(zeile).join('')}</div>`).join('')}
       <h2>Wohin es kommt</h2><div class="liste">${proTisch(neu, '')}</div>`
     : '<p class="leise">Nichts Neues zum Bestellen.</p>'}
     ${unterwegs.length ? `<h2>Zum Bringen und Kassieren</h2><div class="liste">${proTisch(unterwegs, '/k')}</div>` : ''}
-  </main><div class="unten">${alle.length ? '<button class="haupt" data-a="bestellt">Alles bestellt</button>' : ''}${nav('ausschank')}</div>`;
+  </main><div class="unten">${alle.length ? `<button class="haupt" data-a="bestellt">${wahl2.length && wahl2.length < neu.length ? `${wahl2.length} Stück bestellt` : 'Alles bestellt'}</button>` : ''}${nav('ausschank')}</div>`;
 }
 
 const auswahl = () => O.filter(u => gewaehlt.has(u.id));
@@ -522,11 +542,13 @@ function seiteKassieren(tische, zurueck, reihe = 0) {
 }
 
 /* ---------- Statistik ---------- */
+// Trinkgeld einer Zahlung. undefined: mit der alten Fassung auf einem anderen Handy kassiert, dann weiß es nur dieses
+const trinkVon = z => z.tg ?? (z.g === S.geraet ? S.trink[z.id] || 0 : undefined);
 function auswerten(liste0) {
   const arten = new Map();
   let umsatz = 0, trinkgeld = 0, stueck = 0;
   for (const z of liste0) {
-    umsatz += z.summe; trinkgeld += S.trink[z.id] || 0;
+    umsatz += z.summe; trinkgeld += trinkVon(z) || 0;
     for (const u of Object.values(z.posten || {})) {
       const e = arten.get(u.a) || { artikel: u.a, name: u.a === 'sonstiges' ? 'Sonstiges' : (ARTIKEL.get(u.a) || { name: u.n }).name, menge: 0, betrag: 0 };
       stueck++; e.menge++; e.betrag += u.p; arten.set(u.a, e);
@@ -570,6 +592,7 @@ function seiteAbend() {
       <div><span class="leise">Verkaufte Stück</span><b class="zahl">${w.stueck}</b></div>
     </div>
     <button class="breit" style="margin-top:10px" data-a="geh" data-v="alle">Übersicht aller Bedienungen</button>
+    <button class="breit" style="margin-top:8px" data-a="geh" data-v="reihen">Abrechnung nach Reihen</button>
     <h2>Verkauft</h2>
     ${w.liste.length ? tabelleVerkauft(w.liste) : '<p class="leise">Noch nichts kassiert.</p>'}
     ${heute ? `${eigene.length ? `<h2>Letzte Zahlungen</h2><div class="liste">${eigene.slice(-5).reverse().map(z =>
@@ -624,7 +647,7 @@ function seiteAlle() {
   if (!tage.includes(tagWahl)) tagWahl = 'alle';
   const leute = personen(gefiltert());
   const knopf = (v, text) => `<button data-a="tag" data-v="${v}" aria-pressed="${tagWahl === v}">${text}</button>`;
-  return `${kopf('Alle Bedienungen', '', S.abend ? 'abend' : 'tische')}<main>
+  return `${kopf('Alle Bedienungen', '', S.abend ? 'abend' : 'tische', reiterAlle('alle'))}<main>
     ${tage.length > 1 ? `<div class="chips" style="margin-bottom:12px">${knopf('alle', 'Alle Abende')}${tage.map(t => knopf(t, tagName(t))).join('')}</div>` : ''}
     ${leute.length ? `<div class="werte">
       <div><span class="leise">Umsatz</span><b class="zahl">${euro(leute.reduce((s, p) => s + p.umsatz, 0))}</b></div>
@@ -638,6 +661,71 @@ function seiteAlle() {
     : '<p>Noch keine Zahlen da.</p>'}
     ${SERVER && !S.team ? '<p class="leise" style="margin-top:16px">Ohne Team-Code siehst du hier nur dich selbst.</p>' : ''}
   </main>`;
+}
+/* ---------- Abrechnung nach Reihen ----------
+   Der laufende Abend kommt live. Frühere Abende werden beim Öffnen der Seite geholt, nicht bei jeder Änderung, das spart Datenverkehr. */
+let reihenTag = '';
+const geholt = {}; // Tag -> {team, z, merkmal, laedt, fehler}
+const geholtVon = tag => (geholt[tag] && geholt[tag].team === S.team ? geholt[tag] : undefined);
+const merkmal = tag => Object.entries(hole(D, 's/' + tag) || {}).map(([g, x]) => g + x.stand).sort().join();
+function zahlungenVon(tag) {
+  let z;
+  if (S.abend && S.abend.tag === tag) z = abendDaten().z;
+  else if (!S.team || !SERVER) z = (S.archiv.find(a => a.tag === tag) || {}).zahlungen;
+  else {
+    const o = { z: kopie((geholtVon(tag) || {}).z || {}) }; // was noch auf Internet wartet, zählt schon mit
+    for (const w of S.warte) for (const [k, v] of Object.entries(w.patch)) if (k.startsWith(`t/${tag}/z/`)) setze(o, k.slice(`t/${tag}/`.length), v);
+    z = o.z;
+  }
+  // Wer aus der Übersicht entfernt wurde, zählt auch hier nicht
+  const da = hole(D, 's/' + tag) || {};
+  return Object.entries(z || {}).filter(([, x]) => x && x.posten && da[x.g]).map(([id, x]) => ({ id, ...x, posten: Object.values(x.posten) }));
+}
+async function reihenHolen(tag, neu = false) {
+  if (!tag || !S.team || !SERVER || (S.abend && S.abend.tag === tag)) return;
+  const alt = geholtVon(tag);
+  if (alt && (alt.laedt || (!neu && alt.merkmal === merkmal(tag)))) return;
+  const e = geholt[tag] = { team: S.team, z: alt && alt.z, merkmal: alt && alt.merkmal, laedt: true }, m = merkmal(tag);
+  try {
+    const r = await fetch(`${wurzel()}/t/${tag}/z.json`, { signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined });
+    if (!r.ok) throw 0;
+    e.z = (await r.json()) || {}; e.merkmal = m;
+  } catch (_) { e.fehler = true; }
+  e.laedt = false;
+  if (weg_()[0] === 'reihen') vonAussen();
+}
+// Jedes Stück zählt bei der Reihe seines Tisches, das Trinkgeld bei der Reihe, in der kassiert wurde
+function nachReihe(liste) {
+  return REIHE.map((_, i) => ({ nr: i + 1, ...auswerten(liste.filter(z => reiheVon(z.posten[0].t) === i + 1)) })).filter(r => r.stueck);
+}
+const dreiZahlen = e => `<dl class="drei"><div><dt>Bruttoumsatz</dt><dd class="zahl">${euro(e.umsatz + e.trinkgeld)}</dd></div>
+  <div><dt>Umsatz ohne Trinkgeld</dt><dd class="zahl">${euro(e.umsatz)}</dd></div><div><dt>Nur Trinkgeld</dt><dd class="zahl">${euro(e.trinkgeld)}</dd></div></dl>`;
+const tageMitZahlen = () => [...new Set(alleAbende().map(e => e.tag))].sort();
+const reiterAlle = seite => `<div class="reiter"><button data-a="geh" data-v="alle" aria-pressed="${seite === 'alle'}">Bedienungen</button><button data-a="geh" data-v="reihen" aria-pressed="${seite === 'reihen'}">Reihen</button></div>`;
+const reihenTagJetzt = () => { const t = tageMitZahlen(); return t.includes(reihenTag) ? reihenTag : t[t.length - 1] || ''; };
+function seiteReihen() {
+  const tage = tageMitZahlen(), tag = reihenTagJetzt();
+  const seite = inhalt => `${kopf('Nach Reihen', '', S.abend ? 'abend' : 'tische', reiterAlle('reihen'))}<main>
+    ${tage.length > 1 ? `<div class="chips" style="margin-bottom:12px">${tage.slice().reverse().map(t => `<button data-a="reihenTag" data-v="${t}" aria-pressed="${tag === t}">${tagName(t)}</button>`).join('')}</div>` : tag ? `<p class="leise" style="margin-bottom:8px">${tagName(tag)}</p>` : ''}${inhalt}</main>`;
+  if (!tag) return seite('<p>Noch nichts kassiert.</p>');
+  const live = !S.team || !SERVER || (S.abend && S.abend.tag === tag), g = live ? {} : geholtVon(tag) || { laedt: true };
+  const nochmal = text => `<div class="zeile" style="margin-bottom:12px"><span class="name">${text}</span><button data-a="reihenNeu">Aktualisieren</button></div>`;
+  if (!live && !g.z) return seite(g.laedt ? '<p class="leise">Wird geladen …</p>' : nochmal('Dafür braucht es kurz Internet.'));
+  const liste = zahlungenVon(tag), alt = !live && g.merkmal !== merkmal(tag), alles = auswerten(liste), reihen = nachReihe(liste);
+  const ohne = liste.filter(z => trinkVon(z) === undefined).length;
+  // Gegenprobe mit der Übersicht der Bedienungen, damit der Kassierer sich auf die Summe verlassen kann
+  const anders = alt ? [] : Object.entries(hole(D, 's/' + tag) || {}).map(([geraet, e]) => [e.name, e.umsatz - liste.filter(z => z.g === geraet).reduce((s, z) => s + z.summe, 0)]).filter(([, d]) => d);
+  return seite(`${alt ? nochmal(g.laedt ? 'Wird aktualisiert …' : g.fehler ? 'Kein Internet, das ist ein älterer Stand.' : 'Inzwischen hat sich etwas geändert.') : ''}
+    ${anders.map(([name, d]) => `<div class="zeile kasten-rot" style="margin-bottom:12px"><span class="name">Bei ${esc(name)} ${d > 0 ? 'fehlen in den Reihen' : 'stehen in den Reihen zu viel'}: ${euro(Math.abs(d))}</span></div>`).join('')}
+    <h2 style="margin-top:0">Ganzer Abend, ${alles.stueck} Stück</h2><div class="zeile">${dreiZahlen(alles)}</div>
+    ${ohne ? `<p class="notiz" style="margin-top:8px">Bei ${ohne} ${ohne === 1 ? 'Zahlung' : 'Zahlungen'} fehlt das Trinkgeld, da lief noch die alte App.</p>` : ''}
+    <h2>Reihen, antippen für alle Produkte</h2><div class="liste">${reihen.map(r => `<button class="wahl reihenkarte" data-a="reiheZeigen" data-v="${tag}/${r.nr}">
+      <span class="oben"><b>Reihe ${r.nr}</b><span class="zahl">${r.stueck} Stück ›</span></span>${dreiZahlen(r)}</button>`).join('')}</div>`);
+}
+function fensterReihe(tag, nr) {
+  fenster(() => { const r = nachReihe(zahlungenVon(tag)).find(r => r.nr === nr);
+    return `<h1>Reihe ${nr}, ${tagName(tag)}</h1>${r ? `${dreiZahlen(r)}<h2>Verkauft, ${r.stueck} Stück</h2>${tabelleVerkauft(r.liste)}` : '<p>Hier ist noch nichts kassiert.</p>'}
+      <button class="haupt breit" style="margin-top:14px" data-a="zu">Fertig</button>`; }, true);
 }
 function fensterRang(id) {
   const r = rangliste(personen(gefiltert())).find(r => r.id === id);
@@ -766,15 +854,19 @@ let toastUhr = 0;
 function toast(text) {
   clearTimeout(toastUhr);
   $('#toast').innerHTML = `<span>${esc(text)}</span><button data-a="rueckgaengig">Rückgängig</button>`;
-  $('#toast').hidden = false;
+  $('#toast').hidden = false; toastPlatz();
   toastUhr = setTimeout(toastWeg, 7000);
 }
+// Immer über den Knöpfen unten, auch nach einem Seitenwechsel. Sonst trifft man beim Weitertippen „Rückgängig“.
+function toastPlatz() { const unten = $('#app .unten') || $('#app .fuss'); $('#toast').style.bottom = (unten ? unten.offsetHeight : 0) + 12 + 'px'; }
 function toastWeg() { clearTimeout(toastUhr); $('#toast').hidden = true; vorher = null; }
 
 /* ---------- Aktionen ---------- */
 const tischJetzt = () => Number(weg_()[1]);
 let vonReihe = false; // Tisch aus der Reihe geöffnet, dann führt Zurück wieder dorthin
 const zeileMit = v => gruppen(vonTisch(tischJetzt())).find(z => z.key === v);
+// Alles auswählen, oder abwählen, wenn schon alles ausgewählt ist
+const umschalten = (menge, ids) => { const an = !ids.every(id => menge.has(id)); for (const id of ids) if (an) menge.add(id); else menge.delete(id); };
 const AKTION = {
   geh: v => geh(v),
   zu: () => zu(),
@@ -845,11 +937,15 @@ const AKTION = {
     zu(); aendern(dazu(tischJetzt(), { a: 'sonstiges', n: name, p: preis }));
   },
 
-  wessen: v => { wessen = v; zeichnen(); scrollTo(0, 0); },
+  wessen: v => { wessen = v; abgehakt.clear(); zeichnen(); scrollTo(0, 0); },
+  abhaken: v => { const z = ausschankGruppen(ausschankNeu()).find(z => z.key === v); if (z) umschalten(abgehakt, z.ids); zeichnen(); },
+  abhakenMinus: v => { const z = ausschankGruppen(ausschankNeu()).find(z => z.key === v), id = z && z.ids.filter(id => abgehakt.has(id)).pop(); if (id) abgehakt.delete(id); zeichnen(); },
+  abhakenBlock: v => { umschalten(abgehakt, ausschankGruppen(ausschankNeu()).filter(z => blockVon(z) === v).flatMap(z => z.ids)); zeichnen(); },
   bestellt: () => {
-    const u = O.filter(x => !x.ab && passtWessen(x)), andere = u.filter(x => !meins(x));
-    const los = () => aendern(Object.fromEntries(u.filter(x => O.some(y => y.id === x.id)).map(x => [pf(`p/${x.id}/ab`), true])), `${u.length} Stück bestellt`);
-    if (andere.length) frage('Auch für die anderen bestellt?', `Von den ${u.length} Stück hat ${namen(andere)} ${andere.length} aufgenommen. Sie gelten dann bei allen als bestellt.`, 'Alles bestellt', los); else los();
+    const neu = ausschankNeu(), wahl = neu.filter(x => abgehakt.has(x.id));
+    const u = wahl.length ? wahl : neu, andere = u.filter(x => !meins(x));
+    const los = () => { abgehakt.clear(); aendern(Object.fromEntries(u.filter(x => O.some(y => y.id === x.id)).map(x => [pf(`p/${x.id}/ab`), true])), `${u.length} Stück bestellt`); };
+    if (andere.length) frage('Auch für die anderen bestellt?', `Von den ${u.length} Stück hat ${namen(andere)} ${andere.length} aufgenommen. Sie gelten dann bei allen als bestellt.`, 'Ja, bestellt', los); else los();
   },
 
   waehlen: v => {
@@ -883,7 +979,7 @@ const AKTION = {
     gewaehlt.clear(); zu();
     const id = neueId(), tische = tischeAus(z.posten);
     if (z.trinkgeld) S.trink[id] = z.trinkgeld;
-    const patch = { [pf('z/' + id)]: { g: S.geraet, v: S.name, zeit: Date.now(), summe: z.summe, posten: z.posten }, ...loeschen(z.posten.map(u => u.id)) };
+    const patch = { [pf('z/' + id)]: { g: S.geraet, v: S.name, zeit: Date.now(), summe: z.summe, tg: z.trinkgeld, posten: z.posten }, ...loeschen(z.posten.map(u => u.id)) };
     aendern(mitZahlen(patch), `${tischText(tische)}: ${euro(z.summe)} bezahlt`);
     const [seite, nr] = weg_(), hier = seite === 'r' ? REIHE[nr - 1] : [Number(nr)];
     if (!O.some(u => hier.includes(u.t))) geh('tische');
@@ -905,6 +1001,9 @@ const AKTION = {
   },
   teilen: () => teilen(),
   tag: v => { tagWahl = v; zeichnen(); },
+  reihenTag: v => { reihenTag = v; reihenHolen(v); zeichnen(); },
+  reihenNeu: () => { reihenHolen(reihenTagJetzt(), true); zeichnen(); },
+  reiheZeigen: v => { const [tag, nr] = v.split('/'); fensterReihe(tag, Number(nr)); },
   rang: v => fensterRang(v),
   person: v => fensterPerson(v),
   personWeg: v => {
@@ -955,11 +1054,13 @@ let letzteSeite = weg_(), behalten = false;
 window.addEventListener('hashchange', () => {
   zu();
   if (behalten) behalten = false; else gewaehlt.clear();
+  abgehakt.clear();
   if (weg_()[0] === 'team') return linkAnnehmen();
   const [seite, nr] = weg_();
   // Jeder andere Tisch startet wieder bei den Getränken
   if (seite === 't' && !(letzteSeite[0] === 't' && letzteSeite[1] === nr)) { reiter = 0; vonReihe = letzteSeite[0] === 'r'; }
   letzteSeite = weg_();
+  if (seite === 'reihen') reihenHolen(reihenTagJetzt());
   zeichnen(); scrollTo(0, 0);
 });
 window.addEventListener('storage', e => { if (e.key === SCHLUESSEL) { S = laden(); neuBerechnen(); toastWeg(); zeichnen(); verbinden(); } });
@@ -994,7 +1095,7 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   // Neue Fassung geladen: gleich übernehmen, aber nicht mitten in einem offenen Fenster oder einer Eingabe
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!schonDa) return;
-    const los = () => { if (dlg.open || druck || gewaehlt.size || !S.abend && document.activeElement.tagName === 'INPUT') setTimeout(los, 1000); else location.reload(); };
+    const los = () => { if (dlg.open || druck || gewaehlt.size || abgehakt.size || !S.abend && document.activeElement.tagName === 'INPUT') setTimeout(los, 1000); else location.reload(); };
     los();
   });
 }

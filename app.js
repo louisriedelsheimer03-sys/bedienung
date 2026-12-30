@@ -392,7 +392,7 @@ function zeichnen() {
   const [seite, nr, unter] = weg_();
   const t = Number(nr);
   let html;
-  if (seite === 'alle') html = seiteAlle();
+  if (seite === 'alle') { sonstigesHolen(true); html = seiteAlle(); }
   else if (seite === 'reihen') { const tag = reihenTagJetzt(); if (!geholtVon(tag)) reihenHolen(tag); html = seiteReihen(); }
   else if (!S.abend) html = seiteStart();
   else if (seite === 't' && t >= 1 && t <= ANZAHL_TISCHE) html = unter === 'k' ? seiteKassieren([t], 't/' + t) : seiteTisch(t);
@@ -596,6 +596,16 @@ function seiteKassieren(tische, zurueck, reihe = 0) {
 }
 
 /* ---------- Statistik ---------- */
+// Sonstiges zählt nach dem eingetippten Namen. „Bmi“ und „BMI“ sind dasselbe, gezeigt wird die Schreibweise mit mehr Großbuchstaben.
+const SONST = new Map(); // Kennung -> Name
+const AUCH = new Map([...PRODUKTE.values()].filter(p => !p.auswahl).flatMap(p => [p.name, ...(p.auch || [])].map(n => [n.toLowerCase(), p.id]))); // eingetippt, gibt es aber als Taste
+function sonstId(name) {
+  const n = String(name || 'Sonstiges').trim().replace(/\s+/g, ' '), id = 'sonstiges:' + n.toLowerCase(), gross = x => (x.match(/\p{Lu}/gu) || []).length;
+  if (AUCH.has(n.toLowerCase())) return AUCH.get(n.toLowerCase());
+  if (!SONST.has(id) || gross(n) > gross(SONST.get(id))) SONST.set(id, n);
+  return id;
+}
+const artikelName = (id, sonst) => SONST.get(id) || (id === 'sonstiges' ? 'Sonstiges' : (ARTIKEL.get(id) || { name: sonst }).name);
 // Trinkgeld einer Zahlung. undefined: mit der alten Fassung auf einem anderen Handy kassiert, dann weiß es nur dieses
 const trinkVon = z => z.tg ?? (z.g === S.geraet ? S.trink[z.id] || 0 : undefined);
 function auswerten(liste0) {
@@ -604,8 +614,8 @@ function auswerten(liste0) {
   for (const z of liste0) {
     umsatz += z.summe; trinkgeld += trinkVon(z) || 0;
     for (const u of Object.values(z.posten || {})) {
-      const e = arten.get(u.a) || { artikel: u.a, name: u.a === 'sonstiges' ? 'Sonstiges' : (ARTIKEL.get(u.a) || { name: u.n }).name, menge: 0, betrag: 0 };
-      stueck++; e.menge++; e.betrag += u.p; arten.set(u.a, e);
+      const id = u.a === 'sonstiges' ? sonstId(u.n) : u.a, e = arten.get(id) || { artikel: id, menge: 0, betrag: 0 };
+      e.name = artikelName(id, u.n); stueck++; e.menge++; e.betrag += u.p; arten.set(id, e);
     }
   }
   const liste = [...arten.values()].sort((a, b) => rang(a.artikel) - rang(b.artikel));
@@ -623,7 +633,7 @@ function nachProdukt(liste) {
     m.set(id, p);
   }
   for (const p of m.values()) p.sorten.sort((a, b) => a.rang - b.rang);
-  return [...m.values()].sort((a, b) => (PLATZ.get(a.id) ?? 999) - (PLATZ.get(b.id) ?? 999));
+  return [...m.values()].sort((a, b) => (PLATZ.get(a.id) ?? 999) - (PLATZ.get(b.id) ?? 999) || a.name.localeCompare(b.name, 'de'));
 }
 const tabelleVerkauft = (liste, betrag = true) => `<table><thead><tr class="leise"><th>Was</th><th>Stück</th>${betrag ? '<th>Betrag</th>' : ''}</tr></thead><tbody>${nachProdukt(liste).map(p => {
   const zeile = (name, e, k) => `<tr class="${k}"><td>${esc(name)}</td><td class="zahl">${k.includes('unter') ? e.menge : `<b>${e.menge}</b>`}</td>${betrag ? `<td class="zahl">${euro(e.betrag)}</td>` : ''}</tr>`;
@@ -667,7 +677,17 @@ const alleAbende = () => Object.entries(D.s || {}).flatMap(([tag, e]) => Object.
 const personId = e => e.name.trim().toLowerCase();
 const tagName = t => new Date(t + 'T12:00').toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' });
 const alsListe = mengen => Object.entries(mengen).map(([artikel, menge]) => ({ artikel, menge,
-  name: artikel === 'sonstiges' ? 'Sonstiges' : (ARTIKEL.get(artikel) || { name: 'Nicht mehr auf der Karte' }).name }));
+  name: artikelName(artikel, 'Nicht mehr auf der Karte') }));
+
+// In den Verkaufszahlen steht nur, wie viel Sonstiges es war. Was genau, steht in den Zahlungen.
+function mengenGenau(e) {
+  const { sonstiges: rest = 0, ...m } = e.mengen;
+  let offen = rest;
+  if (rest) for (const z of zahlungenVon(e.tag)) if (z.g === e.geraet) for (const u of z.posten) if (u.a === 'sonstiges' && offen > 0) { const id = sonstId(u.n); m[id] = (m[id] || 0) + 1; offen--; }
+  if (offen) m.sonstiges = offen; // Zahlungen noch nicht geladen
+  return m;
+}
+const sonstigesHolen = nurNeu => { for (const tag of new Set(alleAbende().filter(e => e.mengen.sonstiges).map(e => e.tag))) if (!nurNeu || !geholtVon(tag)) reihenHolen(tag); };
 
 function personen(abende) {
   const m = new Map();
@@ -675,7 +695,7 @@ function personen(abende) {
     const id = personId(e);
     const p = m.get(id) || { id, name: e.name, umsatz: 0, stueck: 0, mengen: {}, abende: [] };
     p.umsatz += e.umsatz; p.abende.push(e);
-    for (const [a, n] of Object.entries(e.mengen)) { p.mengen[a] = (p.mengen[a] || 0) + n; p.stueck += n; }
+    for (const [a, n] of Object.entries(mengenGenau(e))) { p.mengen[a] = (p.mengen[a] || 0) + n; p.stueck += n; }
     m.set(id, p);
   }
   return [...m.values()].sort((a, b) => b.stueck - a.stueck || a.name.localeCompare(b.name, 'de'));
@@ -688,7 +708,7 @@ function rangliste(leute) {
     r.menge += e.menge; r.leute.push({ name: p.name, menge: e.menge, sorten: e.sorten }); m.set(e.id, r);
   }
   for (const r of m.values()) r.leute.sort((a, b) => b.menge - a.menge || a.name.localeCompare(b.name, 'de'));
-  return [...m.values()].sort((a, b) => (PLATZ.get(a.id) ?? 999) - (PLATZ.get(b.id) ?? 999));
+  return [...m.values()].sort((a, b) => (PLATZ.get(a.id) ?? 999) - (PLATZ.get(b.id) ?? 999) || a.name.localeCompare(b.name, 'de'));
 }
 const KRONE = '<svg class="krone" viewBox="0 0 24 18" aria-hidden="true"><path d="M2 17 0 4l6 5 6-9 6 9 6-5-2 13z"/></svg>';
 const beste = r => r.leute.filter(l => l.menge === r.leute[0].menge);
@@ -747,7 +767,7 @@ async function reihenHolen(tag, neu = false) {
     e.z = (await r.json()) || {}; e.merkmal = m;
   } catch (_) { e.fehler = true; }
   e.laedt = false;
-  if (weg_()[0] === 'reihen') vonAussen();
+  if (['reihen', 'alle'].includes(weg_()[0])) vonAussen();
 }
 // Jedes Stück zählt bei der Reihe seines Tisches, das Trinkgeld bei der Reihe, in der kassiert wurde
 function nachReihe(liste) {
@@ -1187,6 +1207,7 @@ window.addEventListener('hashchange', () => {
   if (seite === 't' && !(letzteSeite[0] === 't' && letzteSeite[1] === nr)) { reiter = 0; vonReihe = letzteSeite[0] === 'r'; }
   letzteSeite = weg_();
   if (seite === 'reihen') reihenHolen(reihenTagJetzt());
+  if (seite === 'alle') sonstigesHolen();
   zeichnen(); scrollTo(0, 0);
 });
 window.addEventListener('storage', e => { if (e.key === SCHLUESSEL) { S = laden(); sicherLaden(); neuBerechnen(); toastWeg(); zeichnen(); verbinden(); } });

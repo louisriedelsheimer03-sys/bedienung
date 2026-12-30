@@ -75,6 +75,14 @@ const KARTE = [
           { id: 'salat', name: 'Gemischter Salat', preis: 800 },
         ],
       },
+      {
+        titel: 'Nachspeisen',
+        produkte: [
+          // "auch": so wurde es vorher unter Sonstiges eingetippt, zählt in der Statistik hier mit
+          { id: 'eisbrownie', name: 'Eis mit Brownie', preis: 500, auch: ['BMI'] },
+          { id: 'heisseliebe', name: 'Heiße Liebe', preis: 500, auch: ['EHI'] },
+        ],
+      },
     ],
   },
 ];
